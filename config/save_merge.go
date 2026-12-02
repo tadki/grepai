@@ -73,18 +73,18 @@ func mappingValue(m *yaml.Node, key string) *yaml.Node {
 
 // mergeValueNodes updates one dst value from its src counterpart.
 func mergeValueNodes(dst, src *yaml.Node) {
-	if dst.Kind == yaml.MappingNode && src.Kind == yaml.MappingNode {
+	if bothKind(dst, src, yaml.MappingNode) {
 		mergeMappingNodes(dst, src)
 		return
 	}
-	if dst.Kind == yaml.SequenceNode && src.Kind == yaml.SequenceNode {
+	if bothKind(dst, src, yaml.SequenceNode) {
 		mergeSequenceNodes(dst, src)
 		return
 	}
 	if yamlNodesEqual(dst, src) {
 		return
 	}
-	if dst.Kind == yaml.ScalarNode && src.Kind == yaml.ScalarNode {
+	if bothKind(dst, src, yaml.ScalarNode) {
 		// Update in place so comments attached to the entry survive.
 		dst.Value = src.Value
 		dst.Tag = src.Tag
@@ -92,6 +92,11 @@ func mergeValueNodes(dst, src *yaml.Node) {
 		return
 	}
 	*dst = *src
+}
+
+// bothKind reports whether dst and src are both of the given YAML kind.
+func bothKind(dst, src *yaml.Node, kind yaml.Kind) bool {
+	return dst.Kind == kind && src.Kind == kind
 }
 
 // mergeSequenceNodes overlays src's elements onto dst, both sequence nodes.
