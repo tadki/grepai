@@ -715,6 +715,16 @@ func (c *Config) Save(projectRoot string) error {
 	}
 
 	configPath := GetConfigPath(projectRoot)
+	if existing, readErr := os.ReadFile(configPath); readErr == nil {
+		merged, mergeErr := mergePreservingComments(existing, data)
+		if mergeErr != nil {
+			return fmt.Errorf("failed to merge into existing config: %w", mergeErr)
+		}
+		data = merged
+	} else if !os.IsNotExist(readErr) {
+		return fmt.Errorf("failed to read existing config file: %w", readErr)
+	}
+
 	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
@@ -808,6 +818,13 @@ func autoInitFromMainWorktree(worktreeRoot, mainWorktree string) error {
 	_ = copyFileIfExists(
 		filepath.Join(mainGrepai, "symbols.gob"),
 		filepath.Join(localGrepai, "symbols.gob"),
+	)
+
+	// Copy watch_state.yaml so the seeded index keeps its mtime bookkeeping
+	// (best-effort: a main worktree without one simply starts fresh).
+	_ = copyFileIfExists(
+		filepath.Join(mainGrepai, WatchStateFileName),
+		filepath.Join(localGrepai, WatchStateFileName),
 	)
 
 	// Ensure .grepai/ is in .gitignore
