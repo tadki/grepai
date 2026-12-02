@@ -56,6 +56,29 @@ func TestSee1693ConfigSaveReplacesValueWhenKindChanges(t *testing.T) {
 	}
 }
 
+// TestSee1693ConfigSaveRewritesStaleScalarTags pins the scalar in-place
+// update's tag and style rewrite: an existing file whose scalar is quoted (so
+// it carries a string tag) where the schema wants an int must still Save into
+// a file that Load accepts (§SPEC-004: Load(Save(c)) == c). Keeping the stale
+// tag or the existing quoting would emit a string the schema cannot decode.
+func TestSee1693ConfigSaveRewritesStaleScalarTags(t *testing.T) {
+	root := t.TempDir()
+	see1693WriteFixture(t, root, "version: 1\nwatch:\n    debounce_ms: \"500\"\n")
+
+	cfg := DefaultConfig()
+	if err := cfg.Save(root); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	reloaded, err := Load(root)
+	if err != nil {
+		t.Fatalf("saved config must stay loadable, got %v", err)
+	}
+	if reloaded.Watch.DebounceMs != cfg.Watch.DebounceMs {
+		t.Fatalf("debounce_ms must round-trip as an int, want %d got %d",
+			cfg.Watch.DebounceMs, reloaded.Watch.DebounceMs)
+	}
+}
+
 // TestSee1693ConfigSaveRepeatedListElementKeepsSingleComment pins the
 // sequence merge's one-to-one reuse: when the fresh list repeats an element
 // that exists once in the file, the surviving element's comments must appear
