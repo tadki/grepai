@@ -387,37 +387,6 @@ func TestRuntimeInitCorruptRPGLoad(t *testing.T) {
 	}
 }
 
-// TestRuntimeInitConfigSaveFail pins the bookkeeping write failure branch:
-// the project dir is made read-only after config load succeeds.
-func TestRuntimeInitConfigSaveFail(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("permission-based counterexample is ineffective for root")
-	}
-	base := t.TempDir()
-	proj := filepath.Join(base, "proj")
-	if err := os.MkdirAll(proj, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(proj, "main.go"), []byte("package main\n\nfunc savedFail() {}\n"), 0o644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	cfg := config.DefaultConfig()
-	if err := cfg.Save(proj); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	if err := os.Chmod(filepath.Join(proj, ".grepai", "config.yaml"), 0o400); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(proj, ".grepai", "config.yaml"), 0o644) })
-
-	ws := runtimeTestWorkspace(base, []config.ProjectEntry{{Name: "ro", Path: proj}})
-	shared := store.NewGOBStore(filepath.Join(base, "shared.gob"))
-	if _, _, err := initializeWorkspaceRuntimes(context.Background(), ws, &noOpEmbedder{}, shared, true); err == nil ||
-		!strings.Contains(err.Error(), "config stage: failed to save last_index_time") {
-		t.Fatalf("config save err=%v", err)
-	}
-}
-
 // failingCloseRPGStore delegates to a real store but fails Close.
 type failingCloseRPGStore struct{ inner rpg.RPGStore }
 

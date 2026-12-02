@@ -369,82 +369,10 @@ func TestHandleWorkspaceFileEvent_SkipsUnchangedFile(t *testing.T) {
 	}
 }
 
-func TestHandleFileEvent_IndexesChangedFileAndUpdatesSymbols(t *testing.T) {
-	ctx := context.Background()
-	projectRoot := t.TempDir()
-
-	srcPath := filepath.Join(projectRoot, "main.go")
-	srcContent := "package main\n\nfunc real() {}\n"
-	if err := os.WriteFile(srcPath, []byte(srcContent), 0644); err != nil {
-		t.Fatalf("failed to create source file: %v", err)
-	}
-
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
-	if err != nil {
-		t.Fatalf("failed to create ignore matcher: %v", err)
-	}
-
-	emb := &countingEmbedder{}
-	scanner := indexer.NewScanner(projectRoot, ignoreMatcher)
-	chunker := indexer.NewChunker(512, 50)
-	vecStore := store.NewGOBStore(filepath.Join(projectRoot, "index.gob"))
-	idx := indexer.NewIndexer(projectRoot, vecStore, emb, chunker, scanner, time.Time{})
-
-	// Seed old hash to force NeedsReindex == true.
-	fileInfo, err := scanner.ScanFile("main.go")
-	if err != nil || fileInfo == nil {
-		t.Fatalf("failed to scan source file: %v", err)
-	}
-	if err := vecStore.SaveDocument(ctx, store.Document{
-		Path:    "main.go",
-		Hash:    "old-hash",
-		ModTime: time.Unix(fileInfo.ModTime, 0),
-	}); err != nil {
-		t.Fatalf("failed to seed old document: %v", err)
-	}
-
-	symbolStore := trace.NewGOBSymbolStore(filepath.Join(projectRoot, "symbols.gob"))
-	defer symbolStore.Close()
-
-	cfg := config.DefaultConfig()
-	lastWrite := time.Time{}
-	handleFileEvent(
-		ctx,
-		idx,
-		scanner,
-		trace.NewRegexExtractor(),
-		symbolStore,
-		nil,
-		nil,
-		[]string{".go"},
-		projectRoot,
-		cfg,
-		&lastWrite,
-		nil,
-		watcher.FileEvent{Type: watcher.EventModify, Path: "main.go"},
-		nil,
-		nil,
-	)
-
-	if emb.embedCalls == 0 && emb.embedBatchCalls == 0 {
-		t.Fatal("expected changed file to trigger embedding")
-	}
-	if cfg.Watch.LastIndexTime.IsZero() {
-		t.Fatal("expected changed file to update config last index time")
-	}
-	if lastWrite.IsZero() {
-		t.Fatal("expected last config write timestamp to be updated")
-	}
-
-	realSymbols, err := symbolStore.LookupSymbol(ctx, "real")
-	if err != nil {
-		t.Fatalf("failed to lookup real symbol: %v", err)
-	}
-	if len(realSymbols) == 0 {
-		t.Fatal("expected symbols to be extracted and saved for changed file")
-	}
-}
-
+// TestHandleFileEvent_IndexesChangedFileAndUpdatesSymbols was rewritten for
+// SEE-1693 and moved to watch_see1693_test.go as
+// TestSee1693HandleFileEvent_IndexesChangedFileAndAdvancesState: the runtime
+// timestamp now advances watch_state.yaml instead of config.yaml.
 func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 	ctx := context.Background()
 	projectRoot := t.TempDir()

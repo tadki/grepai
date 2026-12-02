@@ -1131,6 +1131,13 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 		return fmt.Errorf("failed to load config for %s: %w", projectRoot, err)
 	}
 
+	// Runtime bookkeeping lives in .grepai/watch_state.yaml so the tracked
+	// config.yaml stays untouched during indexing.
+	lastIndexTime, err := config.LoadWatchState(projectRoot)
+	if err != nil {
+		return fmt.Errorf("failed to load watch state for %s: %w", projectRoot, err)
+	}
+
 	log.Printf("Watching project: %s (backend: %s)", projectRoot, cfg.Store.Backend)
 
 	// Initialize store
@@ -1155,7 +1162,7 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	processorRegistry := buildFrameworkRegistry(cfg)
 
 	// Initialize indexer
-	idx := indexer.NewIndexer(projectRoot, st, emb, chunker, scanner, cfg.Watch.LastIndexTime, processorRegistry)
+	idx := indexer.NewIndexer(projectRoot, st, emb, chunker, scanner, lastIndexTime, processorRegistry)
 
 	// Initialize symbol store and extractor
 	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
@@ -1212,15 +1219,14 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
 	// Run initial scan and build symbol index.
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
-	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, false, processorRegistry)
+	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, lastIndexTime, isBackgroundChild, onScan, onEmbed, false, processorRegistry)
 	if err != nil {
 		return err
 	}
 
 	if stats.FilesIndexed > 0 || stats.ChunksCreated > 0 {
-		cfg.Watch.LastIndexTime = time.Now()
-		if err := cfg.Save(projectRoot); err != nil {
-			log.Printf("Warning: failed to save config: %v", err)
+		if err := config.SaveWatchState(projectRoot, time.Now()); err != nil {
+			log.Printf("Warning: failed to save watch state: %v", err)
 		}
 	}
 
@@ -2311,9 +2317,8 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		// Update last_index_time with throttling (only write if 30 seconds have passed)
 		now := time.Now()
 		if now.Sub(*lastConfigWrite) >= configWriteThrottle {
-			cfg.Watch.LastIndexTime = now
-			if err := cfg.Save(projectRoot); err != nil {
-				log.Printf("Warning: failed to save config: %v", err)
+			if err := config.SaveWatchState(projectRoot, now); err != nil {
+				log.Printf("Warning: failed to save watch state: %v", err)
 			}
 			*lastConfigWrite = now
 		}
@@ -2988,6 +2993,13 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		projectCfg = loadedCfg
 	}
 
+	// Runtime bookkeeping lives in .grepai/watch_state.yaml so a tracked
+	// config.yaml stays untouched during indexing.
+	lastIndexTime, err := config.LoadWatchState(project.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("config stage: failed to load watch state: %w", err)
+	}
+
 	ignoreMatcher, err := indexer.NewIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore, projectCfg.Security.Allow)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize ignore matcher: %w", err)
@@ -3004,7 +3016,7 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		projectName:   project.Name,
 		projectPath:   project.Path,
 	}
-	idx := indexer.NewIndexer(project.Path, vectorStore, emb, chunker, scanner, projectCfg.Watch.LastIndexTime, processorRegistry)
+	idx := indexer.NewIndexer(project.Path, vectorStore, emb, chunker, scanner, lastIndexTime, processorRegistry)
 	extractor := trace.NewRegexExtractor()
 	var symbolStore projectSymbolStore
 	if ws.Store.Backend == "postgres" && ws.Store.Postgres.DSN != "" {
@@ -3030,18 +3042,17 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		tracedLanguages = config.DefaultConfig().Trace.EnabledLanguages
 	}
 
-	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, projectCfg.Watch.LastIndexTime, isBackgroundChild, nil, nil, true, processorRegistry)
+	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, lastIndexTime, isBackgroundChild, nil, nil, true, processorRegistry)
 	if err != nil {
 		_ = symbolStore.Close()
 		return nil, nil, fmt.Errorf("initial scan stage: %w", err)
 	}
 	if stats.FilesIndexed > 0 || stats.ChunksCreated > 0 {
-		projectCfg.Watch.LastIndexTime = time.Now()
-		if err := projectCfg.Save(project.Path); err != nil {
+		if err := config.SaveWatchState(project.Path, time.Now()); err != nil {
 			// Losing the mtime bookkeeping silently would make every watcher
 			// recycle re-embed the same files and report fake churn.
 			_ = symbolStore.Close()
-			return nil, nil, fmt.Errorf("config stage: failed to save last_index_time bookkeeping: %w", err)
+			return nil, nil, fmt.Errorf("config stage: failed to save watch state bookkeeping: %w", err)
 		}
 	}
 
