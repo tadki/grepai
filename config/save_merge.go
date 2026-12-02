@@ -16,23 +16,22 @@ import (
 // A target that does not parse as a mapping falls back to the plain fresh
 // bytes.
 func mergePreservingComments(existing, fresh []byte) ([]byte, error) {
-	var existingDoc, freshDoc yaml.Node
+	var existingDoc yaml.Node
 	if err := yaml.Unmarshal(existing, &existingDoc); err != nil {
 		return nil, fmt.Errorf("failed to parse existing config: %w", err)
 	}
+
+	existingBody := documentBody(&existingDoc)
+	if existingBody.Kind != yaml.MappingNode {
+		return fresh, nil
+	}
+
+	var freshDoc yaml.Node
 	if err := yaml.Unmarshal(fresh, &freshDoc); err != nil {
 		return nil, fmt.Errorf("failed to parse marshaled config: %w", err)
 	}
 
-	existingBody := documentBody(&existingDoc)
-	freshBody := documentBody(&freshDoc)
-	if existingBody.Kind != yaml.MappingNode || freshBody.Kind != yaml.MappingNode {
-		return fresh, nil
-	}
-
-	if err := mergeMappingNodes(existingBody, freshBody); err != nil {
-		return nil, err
-	}
+	mergeMappingNodes(existingBody, documentBody(&freshDoc))
 
 	merged, err := yaml.Marshal(&existingDoc)
 	if err != nil {
@@ -51,25 +50,19 @@ func documentBody(n *yaml.Node) *yaml.Node {
 
 // mergeMappingNodes overlays src's key/value pairs onto dst, both mapping
 // nodes.
-func mergeMappingNodes(dst, src *yaml.Node) error {
+func mergeMappingNodes(dst, src *yaml.Node) {
 	for i := 0; i+1 < len(src.Content); i += 2 {
 		key, value := src.Content[i], src.Content[i+1]
 		if current := mappingValue(dst, key.Value); current != nil {
-			if err := mergeValueNodes(current, value); err != nil {
-				return err
-			}
+			mergeValueNodes(current, value)
 			continue
 		}
 		dst.Content = append(dst.Content, key, value)
 	}
-	return nil
 }
 
 // mappingValue returns the value node for key in a mapping node, or nil.
 func mappingValue(m *yaml.Node, key string) *yaml.Node {
-	if m.Kind != yaml.MappingNode {
-		return nil
-	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
 		if m.Content[i].Value == key {
 			return m.Content[i+1]
@@ -79,26 +72,27 @@ func mappingValue(m *yaml.Node, key string) *yaml.Node {
 }
 
 // mergeValueNodes updates one dst value from its src counterpart.
-func mergeValueNodes(dst, src *yaml.Node) error {
+func mergeValueNodes(dst, src *yaml.Node) {
 	if dst.Kind == yaml.MappingNode && src.Kind == yaml.MappingNode {
-		return mergeMappingNodes(dst, src)
+		mergeMappingNodes(dst, src)
+		return
 	}
 	if yamlNodesEqual(dst, src) {
-		return nil
+		return
 	}
 	if dst.Kind == yaml.ScalarNode && src.Kind == yaml.ScalarNode {
 		// Update in place so comments attached to the entry survive.
 		dst.Value = src.Value
 		dst.Tag = src.Tag
 		dst.Style = src.Style
-		return nil
+		return
 	}
 	*dst = *src
-	return nil
 }
 
 // yamlNodesEqual reports semantic equality of two YAML value nodes. Equal
-// values keep the existing node so its comments stay put.
+// values keep the existing node so its comments stay put. A node that will
+// not decode is never treated as equal, so the fresh value replaces it.
 func yamlNodesEqual(a, b *yaml.Node) bool {
 	var av, bv any
 	if err := a.Decode(&av); err != nil {

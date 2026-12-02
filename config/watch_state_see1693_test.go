@@ -83,6 +83,80 @@ func TestSee1693WatchStateCorruptFileFailsLoad(t *testing.T) {
 	}
 }
 
+// TestSee1693WatchStateLoadDirectoryPathFails pins the read side of a state
+// path that exists but cannot be read (a directory standing in for the
+// file): Load must fail loudly instead of silently zeroing bookkeeping.
+func TestSee1693WatchStateLoadDirectoryPathFails(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(GetWatchStatePath(root), 0o755); err != nil {
+		t.Fatalf("mkdir state path: %v", err)
+	}
+	if _, err := LoadWatchState(root); err == nil {
+		t.Fatalf("unreadable state path must fail load")
+	} else if !strings.Contains(err.Error(), "failed to read watch state file") {
+		t.Fatalf("error must name the read failure, got %v", err)
+	}
+}
+
+// TestSee1693WatchStateSaveMkdirFailureFailsLoud pins the save-side config
+// directory failure: a regular file occupying the .grepai path must abort
+// the state write.
+func TestSee1693WatchStateSaveMkdirFailureFailsLoud(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(GetConfigDir(root), []byte("not a directory"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	if err := SaveWatchState(root, time.Now()); err == nil {
+		t.Fatalf("state save must fail when .grepai cannot be created")
+	} else if !strings.Contains(err.Error(), "failed to create config directory") {
+		t.Fatalf("error must name the directory failure, got %v", err)
+	}
+}
+
+// TestSee1693WatchStateSaveWriteFailureFailsLoud pins the fail-loud state
+// write: an existing read-only watch_state.yaml must abort the save.
+func TestSee1693WatchStateSaveWriteFailureFailsLoud(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission-based counterexample is ineffective for root")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(GetConfigDir(root), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	statePath := GetWatchStatePath(root)
+	if err := os.WriteFile(statePath, []byte("last_index_time: 2026-01-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatalf("seed state file: %v", err)
+	}
+	if err := os.Chmod(statePath, 0o400); err != nil {
+		t.Fatalf("chmod state file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(statePath, 0o644) })
+
+	if err := SaveWatchState(root, time.Now()); err == nil {
+		t.Fatalf("state save must fail on a read-only state file")
+	} else if !strings.Contains(err.Error(), "failed to write watch state file") {
+		t.Fatalf("error must name the write failure, got %v", err)
+	}
+}
+
+// TestSee1693YamlNodesEqualUndecodableNodes pins the equality helper's
+// undecodable-node handling: a node that fails to decode is never treated as
+// equal, on either side of the comparison.
+func TestSee1693YamlNodesEqualUndecodableNodes(t *testing.T) {
+	bad := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!timestamp", Value: "not-a-time"}
+	good := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "2026-12-03T00:00:00Z"}
+
+	if yamlNodesEqual(bad, good) {
+		t.Fatalf("undecodable left side must not compare equal")
+	}
+	if yamlNodesEqual(good, bad) {
+		t.Fatalf("undecodable right side must not compare equal")
+	}
+	if !yamlNodesEqual(good, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "2026-12-03T00:00:00Z"}) {
+		t.Fatalf("equal scalars must compare equal")
+	}
+}
+
 // TestSee1693WorktreeAutoInitCopiesWatchState pins the linked-worktree
 // behavior: auto-initialization copies the state file together with the
 // seeded index, so the worktree keeps the mtime skip; a main worktree

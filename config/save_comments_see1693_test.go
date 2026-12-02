@@ -511,6 +511,64 @@ func TestSee1693ConfigSavePreservesAllCommentKinds(t *testing.T) {
 	}
 }
 
+// TestSee1693ConfigSaveCorruptExistingFailsLoud pins the corrupt-file guard:
+// saving onto an existing config that does not parse must fail instead of
+// silently clobbering the file with fresh defaults.
+func TestSee1693ConfigSaveCorruptExistingFailsLoud(t *testing.T) {
+	root := t.TempDir()
+	see1693WriteFixture(t, root, "embedder: [broken")
+	cfg := DefaultConfig()
+	if err := cfg.Save(root); err == nil {
+		t.Fatalf("save onto a corrupt config must fail")
+	} else if !strings.Contains(err.Error(), "failed to merge into existing config") {
+		t.Fatalf("error must name the merge failure, got %v", err)
+	}
+}
+
+// TestSee1693ConfigSaveUnreadableExistingFailsLoud pins the read guard: an
+// existing config that cannot be read must abort the save.
+func TestSee1693ConfigSaveUnreadableExistingFailsLoud(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission-based counterexample is ineffective for root")
+	}
+	root := t.TempDir()
+	see1693WriteFixture(t, root, "version: 1\n")
+	if err := os.Chmod(GetConfigPath(root), 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(GetConfigPath(root), 0o644) })
+
+	cfg := DefaultConfig()
+	if err := cfg.Save(root); err == nil {
+		t.Fatalf("save onto an unreadable config must fail")
+	} else if !strings.Contains(err.Error(), "failed to read existing config file") {
+		t.Fatalf("error must name the read failure, got %v", err)
+	}
+}
+
+// TestSee1693ConfigSaveNonMappingExistingFallsBack pins the fallback: an
+// existing file whose root is not a mapping cannot carry comments, so the
+// save writes the plain fresh bytes.
+func TestSee1693ConfigSaveNonMappingExistingFallsBack(t *testing.T) {
+	root := t.TempDir()
+	see1693WriteFixture(t, root, "just a scalar string")
+	cfg := DefaultConfig()
+	if err := cfg.Save(root); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := os.ReadFile(GetConfigPath(root))
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	want, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal reference: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("non-mapping existing file must fall back to a plain marshal")
+	}
+}
+
 // TestSee1693ConfigSaveNewFileBehaviorUnchanged pins §SPEC-004's
 // file-absent branch: saving into a directory with no config.yaml must
 // produce exactly the same bytes as before (a plain marshal), and the result
