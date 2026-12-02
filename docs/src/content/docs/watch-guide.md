@@ -160,6 +160,22 @@ watch:
 
 To watch only the main worktree, set `discover_worktrees: false` in the **main worktree's** config — see [Git Worktrees](/grepai/git-worktrees/#disabling-worktree-discovery).
 
+### Watch State and Configuration
+
+The watcher treats `.grepai/config.yaml` as user-owned configuration and never rewrites it. The file is safe to track in Git without watcher runs creating runtime changes.
+
+The last-index timestamp is stored separately in each project's `.grepai/watch_state.yaml`:
+
+```yaml
+last_index_time: 2026-12-03T03:30:00+08:00
+```
+
+This runtime file contains only `last_index_time`, which supports the mtime fast path that skips unchanged files. Both single-project and workspace watchers use the same per-project location. Treat it like the other generated files in `.grepai/` and keep it out of version control.
+
+A legacy `watch.last_index_time` entry in `.grepai/config.yaml` still loads with the rest of the configuration, but watch neither reads nor writes it. It can be left in place; no migration is required.
+
+In workspace mode, a project without `.grepai/config.yaml` does not get one generated. Its watcher timestamp is still written to `.grepai/watch_state.yaml`.
+
 ### Persistence
 
 The watcher periodically saves the index:

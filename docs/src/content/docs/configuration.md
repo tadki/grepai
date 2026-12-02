@@ -9,6 +9,12 @@ grepai stores its configuration in `.grepai/config.yaml` in your project root.
 
 Run `grepai init` to create a default configuration.
 
+`.grepai/config.yaml` is user-owned and safe to track in Git. `grepai watch` never rewrites it, and workspace watch does not generate one for a project that does not already have one.
+
+The watcher's runtime timestamp is separate in `.grepai/watch_state.yaml`, which contains only `last_index_time` and supports the mtime fast path for unchanged files. Keep this generated state file out of version control. A legacy `watch.last_index_time` entry in the configuration still loads, but watch neither reads nor writes it; no migration is required.
+
+When `config.Save` updates an existing configuration file, it preserves comments, including comments in nested mappings and on retained list elements.
+
 ## Full Configuration Reference
 
 ```yaml
