@@ -173,7 +173,6 @@ func TestSee1693HandleFileEvent_IndexesChangedFileAndAdvancesState(t *testing.T)
 	symbolStore := trace.NewGOBSymbolStore(filepath.Join(projectRoot, "symbols.gob"))
 	defer symbolStore.Close()
 
-	cfg := config.DefaultConfig()
 	lastWrite := time.Time{}
 	handleFileEvent(
 		ctx,
@@ -185,7 +184,6 @@ func TestSee1693HandleFileEvent_IndexesChangedFileAndAdvancesState(t *testing.T)
 		nil,
 		[]string{".go"},
 		projectRoot,
-		cfg,
 		&lastWrite,
 		nil,
 		watcher.FileEvent{Type: watcher.EventModify, Path: "main.go"},
@@ -232,7 +230,7 @@ func TestSee1693HandleFileEventWritesStateFileNotConfig(t *testing.T) {
 
 	lastWrite := time.Time{}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
 		watcher.FileEvent{Type: watcher.EventModify, Path: "a.go"}, nil, nil)
 
 	see1693AssertConfigUntouched(t, root, before)
@@ -261,7 +259,7 @@ func TestSee1693HandleFileEventStateWriteThrottled(t *testing.T) {
 
 	lastWrite := time.Time{}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
 		watcher.FileEvent{Type: watcher.EventModify, Path: "a.go"}, nil, nil)
 
 	statePath := filepath.Join(root, filepath.FromSlash(see1693StateFileRel))
@@ -275,7 +273,7 @@ func TestSee1693HandleFileEventStateWriteThrottled(t *testing.T) {
 		t.Fatalf("modify b.go: %v", err)
 	}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
 		watcher.FileEvent{Type: watcher.EventModify, Path: "b.go"}, nil, nil)
 
 	second, err := os.ReadFile(statePath)
@@ -320,7 +318,7 @@ func TestSee1693HandleFileEventNoConfigProjectGetsNoConfigFile(t *testing.T) {
 
 	lastWrite := time.Time{}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
 		watcher.FileEvent{Type: watcher.EventModify, Path: "a.go"}, nil, nil)
 
 	if config.Exists(root) {
@@ -478,7 +476,7 @@ func TestSee1693HandleFileEventStateWriteFailureWarns(t *testing.T) {
 
 	lastWrite := time.Time{}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
 		watcher.FileEvent{Type: watcher.EventModify, Path: "a.go"}, nil, nil)
 
 	if lastWrite.IsZero() {

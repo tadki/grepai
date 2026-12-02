@@ -511,6 +511,62 @@ func TestSee1693ConfigSavePreservesAllCommentKinds(t *testing.T) {
 	}
 }
 
+// TestSee1693ConfigSaveListMutationKeepsElementComments pins §SPEC-004's
+// list branch: adding and removing elements of the ignore list must keep the
+// comments of surviving elements (the two SEE-1686 lines sit above one
+// element), admit the added element, and drop the removed element together
+// with its own comment.
+func TestSee1693ConfigSaveListMutationKeepsElementComments(t *testing.T) {
+	root := t.TempDir()
+	see1693WriteFixture(t, root, see1693KOLConfigYAML)
+	before, err := os.ReadFile(GetConfigPath(root))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	cfg, err := Load(root)
+	if err != nil {
+		t.Fatalf("load fixture: %v", err)
+	}
+	updated := make([]string, 0, len(cfg.Ignore)+1)
+	for _, entry := range cfg.Ignore {
+		if entry == "vendor" {
+			continue
+		}
+		updated = append(updated, entry)
+	}
+	updated = append(updated, ".cache")
+	cfg.Ignore = updated
+
+	if err := cfg.Save(root); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	after, err := os.ReadFile(GetConfigPath(root))
+	if err != nil {
+		t.Fatalf("re-read config: %v", err)
+	}
+
+	assertSee1693CommentsPreserved(t, before, after)
+
+	if !strings.Contains(string(after), "- .cache") {
+		t.Fatalf("added ignore entry missing from saved file, got:\n%s", string(after))
+	}
+	if strings.Contains(string(after), "- vendor") {
+		t.Fatalf("removed ignore entry must be gone, got:\n%s", string(after))
+	}
+	if !strings.Contains(string(after), "- addons/godot_mcp") {
+		t.Fatalf("surviving ignore entry missing from saved file, got:\n%s", string(after))
+	}
+
+	reloaded, err := Load(root)
+	if err != nil {
+		t.Fatalf("reload saved config: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded.Ignore, updated) {
+		t.Fatalf("ignore list must round-trip, want %v got %v", updated, reloaded.Ignore)
+	}
+}
+
 // TestSee1693ConfigSaveCorruptExistingFailsLoud pins the corrupt-file guard:
 // saving onto an existing config that does not parse must fail instead of
 // silently clobbering the file with fresh defaults.

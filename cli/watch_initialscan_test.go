@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/indexer"
 	"github.com/yoanbernabeu/grepai/store"
 	"github.com/yoanbernabeu/grepai/trace"
@@ -252,7 +251,6 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("failed to seed symbol store: %v", err)
 	}
 
-	cfg := config.DefaultConfig()
 	lastWrite := time.Time{}
 	handleFileEvent(
 		ctx,
@@ -264,7 +262,6 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		nil,
 		[]string{".go"},
 		projectRoot,
-		cfg,
 		&lastWrite,
 		nil,
 		watcher.FileEvent{Type: watcher.EventModify, Path: "main.go"},
@@ -284,8 +281,8 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("expected no new symbol extraction for unchanged file, got %d", len(realSymbols))
 	}
 
-	if !cfg.Watch.LastIndexTime.IsZero() {
-		t.Fatalf("expected config last index time to remain zero on skip, got %v", cfg.Watch.LastIndexTime)
+	if _, err := os.Stat(filepath.Join(projectRoot, ".grepai", "watch_state.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("unchanged-file skip must not write a watch state file, stat err=%v", err)
 	}
 }
 
@@ -348,10 +345,9 @@ func TestHandleWorkspaceFileEvent_SkipsUnchangedFile(t *testing.T) {
 	chunker := indexer.NewChunker(512, 64)
 	idx := indexer.NewIndexer(projectPath, wrappedStore, emb, chunker, scanner, time.Time{})
 	extractor := trace.NewRegexExtractor()
-	cfg := config.DefaultConfig()
 	var lastConfigWrite time.Time
 
-	handleFileEvent(ctx, idx, scanner, extractor, nil, nil, wrappedStore, nil, projectPath, cfg, &lastConfigWrite, nil, watcher.FileEvent{
+	handleFileEvent(ctx, idx, scanner, extractor, nil, nil, wrappedStore, nil, projectPath, &lastConfigWrite, nil, watcher.FileEvent{
 		Type: watcher.EventModify,
 		Path: "proj/main.go",
 	}, nil, nil)
@@ -409,7 +405,6 @@ func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 		t.Fatalf("failed to seed symbol store: %v", err)
 	}
 
-	cfg := config.DefaultConfig()
 	lastWrite := time.Time{}
 	handleFileEvent(
 		ctx,
@@ -421,7 +416,6 @@ func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 		nil,
 		[]string{".go"},
 		projectRoot,
-		cfg,
 		&lastWrite,
 		nil,
 		watcher.FileEvent{Type: watcher.EventDelete, Path: "main.go"},

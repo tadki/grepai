@@ -75,7 +75,7 @@ func TestHandleFileEventModifyAndDelete(t *testing.T) {
 	}
 
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: target},
 		activity, statsObs)
 	if activityCalls == 0 || statCalls == 0 {
@@ -84,7 +84,7 @@ func TestHandleFileEventModifyAndDelete(t *testing.T) {
 
 	// Rename whose target still exists: re-qualified as modify, not delete.
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventRename, Path: target},
 		nil, nil)
 
@@ -93,7 +93,7 @@ func TestHandleFileEventModifyAndDelete(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventDelete, Path: target},
 		nil, nil)
 }

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/yoanbernabeu/grepai/git"
 	"gopkg.in/yaml.v3"
@@ -324,12 +323,11 @@ func (c *FrameworkFeatureConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type WatchConfig struct {
-	DebounceMs                  int       `yaml:"debounce_ms"`
-	LastIndexTime               time.Time `yaml:"last_index_time,omitempty"`
-	RPGPersistIntervalMs        int       `yaml:"rpg_persist_interval_ms,omitempty"`
-	RPGDerivedDebounceMs        int       `yaml:"rpg_derived_debounce_ms,omitempty"`
-	RPGFullReconcileIntervalSec int       `yaml:"rpg_full_reconcile_interval_sec,omitempty"`
-	RPGMaxDirtyFilesPerBatch    int       `yaml:"rpg_max_dirty_files_per_batch,omitempty"`
+	DebounceMs                  int `yaml:"debounce_ms"`
+	RPGPersistIntervalMs        int `yaml:"rpg_persist_interval_ms,omitempty"`
+	RPGDerivedDebounceMs        int `yaml:"rpg_derived_debounce_ms,omitempty"`
+	RPGFullReconcileIntervalSec int `yaml:"rpg_full_reconcile_interval_sec,omitempty"`
+	RPGMaxDirtyFilesPerBatch    int `yaml:"rpg_max_dirty_files_per_batch,omitempty"`
 	// DiscoverWorktrees controls automatic discovery (and watching) of linked
 	// git worktrees. A pointer is used so that configs without the key keep
 	// the historical default (enabled). Only the main worktree's config is

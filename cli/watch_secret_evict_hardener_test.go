@@ -48,7 +48,7 @@ func TestHandleFileEventSecretEvictRealDocs(t *testing.T) {
 	}
 
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: envRel},
 		nil, nil)
 
@@ -91,7 +91,7 @@ func TestHandleFileEventSecretEvictSymbolsDisclosures(t *testing.T) {
 	var acts []string
 	var deltas []watchStatsDelta
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: envRel},
 		func(state, file string) { acts = append(acts, state+" "+file) },
 		func(projectRoot string, d watchStatsDelta) { deltas = append(deltas, d) })
