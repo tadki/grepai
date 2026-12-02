@@ -771,65 +771,6 @@ type projectSymbolStore interface {
 	GetFileExtractorVersion(filePath string) (string, bool)
 }
 
-func runWatchLoop(ctx context.Context, st store.VectorStore, symbolStore projectSymbolStore, w *watcher.Watcher, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, tracedLanguages []string, projectRoot string, cfg *config.Config, isBackgroundChild bool, processors ...*framework.ProcessorRegistry) error {
-	// Handle signals
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	loopStopCh := daemon.StopChannel()
-
-	if !isBackgroundChild {
-		fmt.Println("\nWatching for changes... (Press Ctrl+C to stop)")
-	} else {
-		log.Println("Watching for changes...")
-	}
-
-	// Periodic persist ticker
-	persistTicker := time.NewTicker(30 * time.Second)
-	defer persistTicker.Stop()
-
-	// Config write throttling - only write every 30 seconds at most
-	var lastConfigWrite time.Time
-
-	// persistAndExit persists all stores before returning from the event loop.
-	persistAndExit := func() error {
-		if err := st.Persist(ctx); err != nil {
-			log.Printf("Warning: failed to persist index on shutdown: %v", err)
-		}
-		if err := symbolStore.Persist(ctx); err != nil {
-			log.Printf("Warning: failed to persist symbol index on shutdown: %v", err)
-		}
-		return nil
-	}
-
-	// Event loop
-	for {
-		select {
-		case <-sigChan:
-			if !isBackgroundChild {
-				fmt.Println("\nShutting down...")
-			} else {
-				log.Println("Shutting down...")
-			}
-			return persistAndExit()
-
-		case <-loopStopCh:
-			log.Println("Stop file detected, shutting down...")
-			return persistAndExit()
-
-		case <-persistTicker.C:
-			if err := st.Persist(ctx); err != nil {
-				log.Printf("Warning: failed to persist index: %v", err)
-			}
-			if err := symbolStore.Persist(ctx); err != nil {
-				log.Printf("Warning: failed to persist symbol index: %v", err)
-			}
-
-		case event := <-w.Events():
-			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, nil, nil, tracedLanguages, projectRoot, &lastConfigWrite, nil, event, nil, nil, processors...)
-		}
-	}
-}
-
 // strictSymbols flips per-file symbol failures from warn+skip to fail-loud:
 // a selected workspace project whose symbols or RPG graph silently degrade
 // would answer trace/refs queries with partial data while the watcher looks
