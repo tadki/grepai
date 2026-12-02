@@ -105,6 +105,10 @@ func see1693RunWatchUntilReady(t *testing.T, root string, emb embedder.Embedder,
 		if werr != nil && !errors.Is(werr, context.Canceled) && !strings.Contains(werr.Error(), "context") {
 			t.Fatalf("watch exited with unexpected error: %v", werr)
 		}
+		// The watch returned on its own, so onReady never runs: waiting on
+		// ready would block forever. Return here and let the caller's
+		// assertions decide whether that early exit is acceptable.
+		return
 	case <-time.After(30 * time.Second):
 		t.Fatalf("watch did not stop within 30s")
 	}
@@ -404,12 +408,25 @@ func TestSee1693WatchProjectCorruptStateFailsLoad(t *testing.T) {
 		t.Fatalf("write corrupt state: %v", err)
 	}
 
-	err := watchProjectWithEventObserver(context.Background(), root, &noOpEmbedder{}, true, nil, nil, nil, nil, nil, nil, nil)
-	if err == nil {
-		t.Fatalf("corrupt watch state must abort watch startup")
-	}
-	if !strings.Contains(err.Error(), "failed to load watch state") {
-		t.Fatalf("error must name the state load failure, got %v", err)
+	// Bound the call: a watcher that starts instead of failing fast would
+	// otherwise run forever and wedge the whole test binary.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- watchProjectWithEventObserver(ctx, root, &noOpEmbedder{}, true, nil, nil, nil, nil, nil, nil, nil)
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatalf("corrupt watch state must abort watch startup")
+		}
+		if !strings.Contains(err.Error(), "failed to load watch state") {
+			t.Fatalf("error must name the state load failure, got %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		cancel()
+		t.Fatalf("corrupt watch state must fail fast instead of starting the watcher")
 	}
 }
 
@@ -467,6 +484,7 @@ func TestSee1693HandleFileEventStateWriteFailureWarns(t *testing.T) {
 		t.Fatalf("modify a.go: %v", err)
 	}
 
+	restoreLog := captureCliLog(t)
 	lastWrite := time.Time{}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
 		cfg.Trace.EnabledLanguages, root, &lastWrite, newRPGRealtimeManager(16),
@@ -474,6 +492,9 @@ func TestSee1693HandleFileEventStateWriteFailureWarns(t *testing.T) {
 
 	if lastWrite.IsZero() {
 		t.Fatalf("bookkeeping throttle timestamp must advance even when the write fails")
+	}
+	if !strings.Contains(restoreLog(), "Warning: failed to save watch state") {
+		t.Fatalf("a failing state write on the event path must be logged as a warning")
 	}
 }
 
