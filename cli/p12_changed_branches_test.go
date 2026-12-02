@@ -550,7 +550,7 @@ func TestHandleFileEventSecretEvict(t *testing.T) {
 
 	// A write event on the denied path must evict, not index.
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: envRel},
 		nil, nil)
 
@@ -569,7 +569,7 @@ func TestHandleFileEventSecretEvict(t *testing.T) {
 		t.Fatalf("write safe: %v", err)
 	}
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: "safe.go"},
 		nil, nil)
 	docs, _ = vecStore.ListDocuments(ctx)
@@ -618,7 +618,7 @@ func TestHandleFileEventSecretEvictUppercaseDir(t *testing.T) {
 
 	// A write event on the uppercase-dir denied path must evict, not index.
 	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
-		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, manager,
+		cfg.Trace.EnabledLanguages, root, &lastWrite, manager,
 		watcher.FileEvent{Type: watcher.EventModify, Path: envRel},
 		nil, nil)
 

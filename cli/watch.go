@@ -825,7 +825,7 @@ func runWatchLoop(ctx context.Context, st store.VectorStore, symbolStore project
 			}
 
 		case event := <-w.Events():
-			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, nil, nil, tracedLanguages, projectRoot, cfg, &lastConfigWrite, nil, event, nil, nil, processors...)
+			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, nil, nil, tracedLanguages, projectRoot, &lastConfigWrite, nil, event, nil, nil, processors...)
 		}
 	}
 }
@@ -1348,7 +1348,7 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 			if onEvent != nil {
 				onEvent(projectRoot, event)
 			}
-			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, rpgEncoder, st, tracedLanguages, projectRoot, cfg, &lastConfigWrite, rpgManager, event, onActivity, onStats, processors...)
+			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, rpgEncoder, st, tracedLanguages, projectRoot, &lastConfigWrite, rpgManager, event, onActivity, onStats, processors...)
 		}
 	}
 }
@@ -2213,7 +2213,7 @@ func extractSymbolsWithFramework(ctx context.Context, extractor trace.SymbolExtr
 	return symbols, refs, nil
 }
 
-func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore projectSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, cfg *config.Config, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) {
+func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore projectSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) {
 	// Security deny: a denied path is never indexed. If it somehow already is
 	// in the index (pre-deny era), the event evicts it instead.
 	if scanner.IsSecretDenied(event.Path) {
@@ -2899,7 +2899,6 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 				runtime.vectorStore,
 				runtime.tracedLanguages,
 				runtime.project.Path,
-				runtime.cfg,
 				&runtime.lastConfigWrite,
 				runtime.manager,
 				event.event,
@@ -2918,7 +2917,6 @@ type workspaceWatchEvent struct {
 
 type workspaceProjectRuntime struct {
 	project         config.ProjectEntry
-	cfg             *config.Config
 	idx             *indexer.Indexer
 	scanner         *indexer.Scanner
 	extractor       *trace.RegexExtractor
@@ -3142,7 +3140,6 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 
 	runtime := &workspaceProjectRuntime{
 		project:         project,
-		cfg:             projectCfg,
 		idx:             idx,
 		scanner:         scanner,
 		extractor:       extractor,

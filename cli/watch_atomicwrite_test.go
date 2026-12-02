@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/indexer"
 	"github.com/yoanbernabeu/grepai/store"
 	"github.com/yoanbernabeu/grepai/trace"
@@ -25,7 +24,6 @@ type atomicWriteHarness struct {
 	vecStore    *store.GOBStore
 	symbolStore *trace.GOBSymbolStore
 	emb         *countingEmbedder
-	cfg         *config.Config
 	lastWrite   time.Time
 }
 
@@ -61,7 +59,6 @@ func newAtomicWriteHarness(t *testing.T) *atomicWriteHarness {
 		vecStore:    vecStore,
 		symbolStore: symbolStore,
 		emb:         emb,
-		cfg:         config.DefaultConfig(),
 	}
 
 	// Index it once, the way a completed initial scan would leave things.
@@ -75,7 +72,7 @@ func newAtomicWriteHarness(t *testing.T) *atomicWriteHarness {
 func (h *atomicWriteHarness) dispatch(ctx context.Context, ev watcher.FileEvent) {
 	handleFileEvent(
 		ctx, h.idx, h.scanner, trace.NewRegexExtractor(), h.symbolStore,
-		nil, h.vecStore, []string{".go"}, h.projectRoot, h.cfg,
+		nil, h.vecStore, []string{".go"}, h.projectRoot,
 		&h.lastWrite, nil, ev, nil, nil,
 	)
 }

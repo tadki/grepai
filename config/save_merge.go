@@ -77,6 +77,10 @@ func mergeValueNodes(dst, src *yaml.Node) {
 		mergeMappingNodes(dst, src)
 		return
 	}
+	if dst.Kind == yaml.SequenceNode && src.Kind == yaml.SequenceNode {
+		mergeSequenceNodes(dst, src)
+		return
+	}
 	if yamlNodesEqual(dst, src) {
 		return
 	}
@@ -88,6 +92,32 @@ func mergeValueNodes(dst, src *yaml.Node) {
 		return
 	}
 	*dst = *src
+}
+
+// mergeSequenceNodes overlays src's elements onto dst, both sequence nodes.
+// The fresh order becomes the final order: each fresh element reuses the
+// existing element it equals (so its comments survive), elements absent from
+// fresh are dropped together with their comments, and fresh-only elements
+// are appended in their fresh positions.
+func mergeSequenceNodes(dst, src *yaml.Node) {
+	merged := make([]*yaml.Node, 0, len(src.Content))
+	reused := make([]bool, len(dst.Content))
+	for _, srcItem := range src.Content {
+		match := -1
+		for i, dstItem := range dst.Content {
+			if !reused[i] && yamlNodesEqual(dstItem, srcItem) {
+				match = i
+				break
+			}
+		}
+		if match >= 0 {
+			reused[match] = true
+			merged = append(merged, dst.Content[match])
+			continue
+		}
+		merged = append(merged, srcItem)
+	}
+	dst.Content = merged
 }
 
 // yamlNodesEqual reports semantic equality of two YAML value nodes. Equal
