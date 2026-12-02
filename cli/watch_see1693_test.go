@@ -400,6 +400,121 @@ func TestSee1693WorkspaceConfiglessProjectNoConfigGenerated(t *testing.T) {
 	}
 }
 
+// TestSee1693WatchProjectCorruptStateFailsLoad pins the single-project
+// fail-loud read: a present-but-corrupt state file must abort the watch
+// startup instead of silently resetting the bookkeeping.
+func TestSee1693WatchProjectCorruptStateFailsLoad(t *testing.T) {
+	root := t.TempDir()
+	see1693OverwriteConfig(t, root, see1693CommentedConfigYAML)
+	if err := os.MkdirAll(config.GetConfigDir(root), 0o755); err != nil {
+		t.Fatalf("mkdir .grepai: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(see1693StateFileRel)), []byte("last_index_time: [not-a-timestamp"), 0o644); err != nil {
+		t.Fatalf("write corrupt state: %v", err)
+	}
+
+	err := watchProjectWithEventObserver(context.Background(), root, &noOpEmbedder{}, true, nil, nil, nil, nil, nil, nil, nil)
+	if err == nil {
+		t.Fatalf("corrupt watch state must abort watch startup")
+	}
+	if !strings.Contains(err.Error(), "failed to load watch state") {
+		t.Fatalf("error must name the state load failure, got %v", err)
+	}
+}
+
+// TestSee1693WatchProjectStateWriteFailureWarns pins the single-project
+// write semantics: a failing state write is logged and the watcher keeps
+// running (matching the previous config-save warning behavior).
+func TestSee1693WatchProjectStateWriteFailureWarns(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission-based counterexample is ineffective for root")
+	}
+	root := t.TempDir()
+	see1693OverwriteConfig(t, root, see1693CommentedConfigYAML)
+	statePath := filepath.Join(root, filepath.FromSlash(see1693StateFileRel))
+	if err := os.WriteFile(statePath, []byte("last_index_time: 2026-01-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatalf("seed state file: %v", err)
+	}
+	if err := os.Chmod(statePath, 0o400); err != nil {
+		t.Fatalf("chmod state file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(statePath, 0o644) })
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc real() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	restoreLog := captureCliLog(t)
+	see1693RunWatchUntilReady(t, root, &noOpEmbedder{}, true, nil)
+	if !strings.Contains(restoreLog(), "Warning: failed to save watch state") {
+		t.Fatalf("failing state write during initial scan must be logged as a warning")
+	}
+}
+
+// TestSee1693HandleFileEventStateWriteFailureWarns pins the event-path
+// write semantics: a failing state write is logged and event handling
+// completes without aborting the watcher.
+func TestSee1693HandleFileEventStateWriteFailureWarns(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission-based counterexample is ineffective for root")
+	}
+	root := t.TempDir()
+	ctx, idx, scanner, extractor, symStore, encoder, vecStore, _ := buildEventRuntime(t, root)
+	statePath := filepath.Join(root, filepath.FromSlash(see1693StateFileRel))
+	if err := os.WriteFile(statePath, []byte("last_index_time: 2026-01-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatalf("seed state file: %v", err)
+	}
+	if err := os.Chmod(statePath, 0o400); err != nil {
+		t.Fatalf("chmod state file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(statePath, 0o644) })
+
+	cfg, err := config.Load(root)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package main\n\nfunc aa2() {}\n"), 0o644); err != nil {
+		t.Fatalf("modify a.go: %v", err)
+	}
+
+	lastWrite := time.Time{}
+	handleFileEvent(ctx, idx, scanner, extractor, symStore, encoder, vecStore,
+		cfg.Trace.EnabledLanguages, root, cfg, &lastWrite, newRPGRealtimeManager(16),
+		watcher.FileEvent{Type: watcher.EventModify, Path: "a.go"}, nil, nil)
+
+	if lastWrite.IsZero() {
+		t.Fatalf("bookkeeping throttle timestamp must advance even when the write fails")
+	}
+}
+
+// TestSee1693WorkspaceCorruptStateFailsLoad pins the workspace fail-loud
+// read: a corrupt state file must abort the project initialization with the
+// stage named.
+func TestSee1693WorkspaceCorruptStateFailsLoad(t *testing.T) {
+	base := t.TempDir()
+	proj := filepath.Join(base, "proj")
+	if err := os.MkdirAll(filepath.Join(proj, ".grepai"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "main.go"), []byte("package main\n\nfunc corrupt() {}\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	if err := cfg.Save(proj); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".grepai", "watch_state.yaml"), []byte("last_index_time: [not-a-timestamp"), 0o644); err != nil {
+		t.Fatalf("write corrupt state: %v", err)
+	}
+
+	ws := runtimeTestWorkspace(base, []config.ProjectEntry{{Name: "corrupt", Path: proj}})
+	shared := store.NewGOBStore(filepath.Join(base, "shared.gob"))
+	if _, _, err := initializeWorkspaceRuntimes(context.Background(), ws, &noOpEmbedder{}, shared, true); err == nil {
+		t.Fatalf("corrupt watch state must abort workspace init")
+	} else if !strings.Contains(err.Error(), "config stage: failed to load watch state") {
+		t.Fatalf("error must name the stage and state load failure, got %v", err)
+	}
+}
+
 // TestSee1693WatchProjectConfigYamlUntouched pins §SPEC-001/§SPEC-003 on the
 // single-project chain: a full watch run over a KOL-shaped config (comments,
 // legacy last_index_time) must leave the file byte-identical while the
