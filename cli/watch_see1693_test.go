@@ -18,7 +18,6 @@ import (
 	"github.com/yoanbernabeu/grepai/store"
 	"github.com/yoanbernabeu/grepai/trace"
 	"github.com/yoanbernabeu/grepai/watcher"
-	"gopkg.in/yaml.v3"
 )
 
 // see1693StateFileRel is the runtime state file location under the project
@@ -77,17 +76,11 @@ func see1693AssertConfigUntouched(t *testing.T, root string, before []byte) {
 
 func see1693ReadStateLastIndexTime(t *testing.T, root string) time.Time {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(see1693StateFileRel)))
+	lastIndexTime, err := config.LoadWatchState(root)
 	if err != nil {
-		t.Fatalf("read watch state file: %v", err)
+		t.Fatalf("load watch state file: %v", err)
 	}
-	var state struct {
-		LastIndexTime time.Time `yaml:"last_index_time"`
-	}
-	if err := yaml.Unmarshal(data, &state); err != nil {
-		t.Fatalf("parse watch state file: %v", err)
-	}
-	return state.LastIndexTime
+	return lastIndexTime
 }
 
 // see1693RunWatchUntilReady runs the single-project watch and stops it right
