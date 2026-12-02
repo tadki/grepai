@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Watch Runtime State Kept Out Of Configuration**: `grepai watch` no longer rewrites `.grepai/config.yaml`; the configuration file is user-owned and safe to track in Git
+  - The last-index timestamp now lives in `.grepai/watch_state.yaml` as its only key, `last_index_time`; ignore this runtime artifact alongside the other generated files in `.grepai/`
+  - Legacy `watch.last_index_time` entries in existing configuration files still load, but watch neither reads nor writes them; no migration is required
+  - Workspace watch no longer generates a configuration file for a project that does not already have one
+
+### Fixed
+
+- **Configuration Comments Preserved On Save**: `config.Save` now preserves comments when updating an existing configuration file, including comments in nested mappings and on retained list elements
+
 ## [0.36.1] - 2026-09-01
 
 ### Fixed
