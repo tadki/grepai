@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -196,6 +197,72 @@ func (s *PostgresStore) Search(ctx context.Context, queryVector []float32, limit
 		})
 	}
 
+	return results, rows.Err()
+}
+
+// SubstringSearch implements the optional SubstringSearcher interface: a
+// case-insensitive position() substring scan for query terms shorter than the
+// FTS5 trigram minimum (e.g. 2-char CJK terms). Terms match literally (no LIKE
+// wildcards); results are ranked by how many distinct terms they contain.
+func (s *PostgresStore) SubstringSearch(ctx context.Context, terms []string, projects []string, pathPrefix string, limit int) ([]SearchResult, error) {
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+
+	args := []interface{}{s.projectID}
+	matchConds := make([]string, len(terms))
+	scoreConds := make([]string, len(terms))
+	for i, term := range terms {
+		args = append(args, term)
+		ph := fmt.Sprintf("$%d", len(args))
+		matchConds[i] = fmt.Sprintf("position(lower(%s) in lower(content)) > 0", ph)
+		scoreConds[i] = fmt.Sprintf("(CASE WHEN position(lower(%s) in lower(content)) > 0 THEN 1 ELSE 0 END)", ph)
+	}
+
+	query := fmt.Sprintf(
+		`SELECT id, file_path, start_line, end_line, content, updated_at, %s AS score
+		 FROM chunks
+		 WHERE project_id = $1 AND (%s)`,
+		strings.Join(scoreConds, " + "), strings.Join(matchConds, " OR "),
+	)
+
+	if len(projects) > 0 {
+		placeholders := make([]string, len(projects))
+		for i, p := range projects {
+			args = append(args, p)
+			placeholders[i] = fmt.Sprintf("$%d", len(args))
+		}
+		query += fmt.Sprintf(" AND split_part(file_path,'/',2) IN (%s)", strings.Join(placeholders, ","))
+	}
+	if pathPrefix != "" {
+		args = append(args, pathPrefix+"%")
+		query += fmt.Sprintf(" AND file_path LIKE $%d", len(args))
+	}
+
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY score DESC, file_path LIMIT $%d", len(args))
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substring search: %w", err)
+	}
+	defer rows.Close()
+
+	var results []SearchResult
+	for rows.Next() {
+		var chunk Chunk
+		var score float32
+		if err := rows.Scan(
+			&chunk.ID, &chunk.FilePath, &chunk.StartLine, &chunk.EndLine,
+			&chunk.Content, &chunk.UpdatedAt, &score,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan row: %w", err)
+		}
+		results = append(results, SearchResult{Chunk: chunk, Score: score})
+	}
 	return results, rows.Err()
 }
 

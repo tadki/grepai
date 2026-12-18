@@ -31,7 +31,28 @@ type Workspace struct {
 	// CustomExtensions is consumed; Size/Overlap are taken from the
 	// per-project config.
 	Chunking ChunkingConfig `yaml:"chunking,omitempty"`
+	Search   SearchConfig   `yaml:"search,omitempty"`
 	Projects []ProjectEntry `yaml:"projects"`
+}
+
+// EffectiveSearchConfig returns the workspace search config with defaults
+// applied: boost rules fall back to the standard defaults, the RRF constant
+// defaults to 60, and an unset hybrid backend falls back to "native". The
+// sqlite path is only defaulted for the fts5 backend, where it resolves to
+// ~/.cache/grepai-hybrid/<workspace>_fts.sqlite.
+func (w *Workspace) EffectiveSearchConfig() SearchConfig {
+	sc := w.Search
+	sc.Boost = DefaultConfig().Search.Boost
+	if sc.Hybrid.Enabled {
+		if sc.Hybrid.Backend == "" {
+			sc.Hybrid.Backend = HybridBackendNative
+		}
+		sc.Hybrid.K = sc.Hybrid.EffectiveK()
+		if sc.Hybrid.Backend == HybridBackendFTS5 && sc.Hybrid.SqlitePath == "" {
+			sc.Hybrid.SqlitePath = DefaultHybridSqlitePath(w.Name)
+		}
+	}
+	return sc
 }
 
 // ProjectEntry represents a single project within a workspace.

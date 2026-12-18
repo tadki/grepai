@@ -107,3 +107,16 @@ type EmbeddingCache interface {
 	// Returns (vector, true, nil) if found, (nil, false, nil) if not found.
 	LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error)
 }
+
+// SubstringSearcher is an optional interface for stores that can answer
+// lexical substring queries directly (postgres position() scan). The hybrid
+// search fts5 backend uses it as the fallback channel for query terms shorter
+// than the FTS5 trigram minimum (e.g. 2-char CJK terms). Stores without the
+// capability simply don't implement it; hybrid search skips the fallback.
+type SubstringSearcher interface {
+	// SubstringSearch returns chunks whose content contains ANY of the terms
+	// (case-insensitive), ranked by how many terms they contain. pathPrefix
+	// scopes the scan to file paths starting with it; projects (workspace
+	// project segment of file_path) filters to the given set; both may be empty.
+	SubstringSearch(ctx context.Context, terms []string, projects []string, pathPrefix string, limit int) ([]SearchResult, error)
+}

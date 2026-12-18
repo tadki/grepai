@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"sync"
 
 	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/embedder"
@@ -14,6 +15,13 @@ type Searcher struct {
 	boostCfg  config.BoostConfig
 	hybridCfg config.HybridConfig
 	dedupCfg  config.DedupConfig
+
+	// lexical is built lazily on the first hybrid search so factory errors
+	// (e.g. a missing FTS5 index) surface at search time, with the failure
+	// remembered — construction is never retried within this Searcher.
+	lexicalOnce    sync.Once
+	lexical        LexicalSearcher
+	lexicalInitErr error
 }
 
 func NewSearcher(st store.VectorStore, emb embedder.Embedder, searchCfg config.SearchConfig) *Searcher {
@@ -24,6 +32,14 @@ func NewSearcher(st store.VectorStore, emb embedder.Embedder, searchCfg config.S
 		hybridCfg: searchCfg.Hybrid,
 		dedupCfg:  searchCfg.Dedup,
 	}
+}
+
+// lexicalSearcher builds (once) the lexical leg selected by the hybrid config.
+func (s *Searcher) lexicalSearcher() (LexicalSearcher, error) {
+	s.lexicalOnce.Do(func() {
+		s.lexical, s.lexicalInitErr = NewLexicalSearcher(s.hybridCfg, s.store)
+	})
+	return s.lexical, s.lexicalInitErr
 }
 
 func (s *Searcher) Search(ctx context.Context, query string, limit int, pathPrefix string) ([]store.SearchResult, error) {
@@ -63,24 +79,24 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int, pathPref
 	return results, nil
 }
 
-// hybridSearch combines vector search and text search using RRF.
+// hybridSearch combines the dense (vector) leg with the configured lexical
+// leg using RRF. The lexical leg is pluggable via LexicalSearcher (see
+// NewLexicalSearcher): "native" preserves the upstream GetAllChunks +
+// substring-scorer behavior; "fts5" adds a BM25/CJK-viable backend.
 func (s *Searcher) hybridSearch(ctx context.Context, query string, queryVector []float32, limit int, pathPrefix string) ([]store.SearchResult, error) {
 	vectorResults, err := s.store.Search(ctx, queryVector, limit, store.SearchOptions{PathPrefix: pathPrefix})
 	if err != nil {
 		return nil, err
 	}
 
-	allChunks, err := s.store.GetAllChunks(ctx)
+	lexical, err := s.lexicalSearcher()
+	if err != nil {
+		return nil, err
+	}
+	textResults, err := lexical.Search(ctx, query, limit, pathPrefix)
 	if err != nil {
 		return nil, err
 	}
 
-	textResults := TextSearch(ctx, allChunks, query, limit, pathPrefix)
-
-	k := s.hybridCfg.K
-	if k <= 0 {
-		k = 60
-	}
-
-	return ReciprocalRankFusion(k, limit, vectorResults, textResults), nil
+	return FusionByKey(s.hybridCfg.EffectiveK(), limit, vectorResults, textResults), nil
 }

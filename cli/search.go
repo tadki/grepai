@@ -595,11 +595,9 @@ func runWorkspaceSearch(ctx context.Context, query string, projects []string, pa
 	}
 	defer st.Close()
 
-	// Create searcher with default search config
-	searchCfg := config.SearchConfig{
-		Hybrid: config.HybridConfig{Enabled: false, K: 60},
-		Boost:  config.DefaultConfig().Search.Boost,
-	}
+	// Create searcher with the workspace's search config — hybrid is
+	// config-driven (workspace.yaml search.hybrid), never hardcoded here.
+	searchCfg := ws.EffectiveSearchConfig()
 	searcher := search.NewSearcher(st, emb, searchCfg)
 
 	// Construct full path prefix for database query

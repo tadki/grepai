@@ -98,9 +98,54 @@ type DedupConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+// Hybrid search backends. "native" is the in-process text leg (GetAllChunks +
+// substring scorer, the upstream behavior); "fts5" fuses the dense leg with a
+// local SQLite FTS5 BM25 index (trigram tokenizer, CJK-friendly) plus a
+// short-term postgres substring fallback — the workspace-grade backend.
+const (
+	HybridBackendNative = "native"
+	HybridBackendFTS5   = "fts5"
+
+	// DefaultRRFK is the RRF constant used when hybrid.k is unset.
+	DefaultRRFK = float32(60)
+)
+
 type HybridConfig struct {
 	Enabled bool    `yaml:"enabled"`
 	K       float32 `yaml:"k"` // RRF constant (default: 60)
+	// Backend selects the lexical leg: "native" (default, upstream behavior)
+	// or "fts5" (local SQLite BM25 index; required for workspace mode where
+	// GetAllChunks-per-query is not viable).
+	Backend string `yaml:"backend,omitempty"`
+	// SqlitePath is the FTS5 index path for the fts5 backend. Empty resolves
+	// to ~/.cache/grepai-hybrid/<workspace>_fts.sqlite (workspace mode) or
+	// ~/.cache/grepai-hybrid/project_fts.sqlite (single-project mode).
+	SqlitePath string `yaml:"sqlite_path,omitempty"`
+}
+
+// EffectiveK returns the RRF constant with the default applied.
+func (c HybridConfig) EffectiveK() float32 {
+	if c.K > 0 {
+		return c.K
+	}
+	return DefaultRRFK
+}
+
+// DefaultHybridSqlitePath returns the default FTS5 index location for a
+// workspace: ~/.cache/grepai-hybrid/<lowercased-workspace>_fts.sqlite. An
+// empty workspace name (single-project hybrid) maps to project_fts.sqlite.
+// Returns "" when the home directory cannot be resolved; the search layer
+// surfaces a clear configuration error in that case.
+func DefaultHybridSqlitePath(workspace string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	name := strings.ToLower(strings.TrimSpace(workspace))
+	if name == "" {
+		name = "project"
+	}
+	return filepath.Join(home, ".cache", "grepai-hybrid", name+"_fts.sqlite")
 }
 
 type BoostConfig struct {
