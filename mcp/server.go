@@ -163,10 +163,24 @@ func NewServerWithWorkspace(projectRoot, workspaceName string) (*Server, error) 
 	return s, nil
 }
 
+// readOnlyHint marks a tool as a read-only query: it never mutates user state.
+// mcp-go defaults every tool to the pessimistic hints (readOnly=false,
+// destructive=true), which mislabels these query tools as destructive in MCP
+// clients even though they only read the index.
+func readOnlyHint() mcp.ToolOption {
+	return mcp.WithToolAnnotation(mcp.ToolAnnotation{
+		ReadOnlyHint:    mcp.ToBoolPtr(true),
+		DestructiveHint: mcp.ToBoolPtr(false),
+		IdempotentHint:  mcp.ToBoolPtr(true),
+		OpenWorldHint:   mcp.ToBoolPtr(true),
+	})
+}
+
 // registerTools registers all grepai tools with the MCP server.
 func (s *Server) registerTools() {
 	// grepai_search tool
 	searchTool := mcp.NewTool("grepai_search",
+		readOnlyHint(),
 		mcp.WithDescription("Semantic code search. Search your codebase using natural language queries. Returns the most relevant code chunks with file paths, line numbers, and similarity scores.\n\nWorkspace search is cross-project: without projects it spans every project of the workspace and result paths carry a <workspace>/<project>/ prefix; with projects=<name> results are scoped to those projects with paths relative to each project root. Omitted workspace resolves to the server default workspace (from mcp-serve --workspace).\n\nExamples:\n- workspace-only mode: workspace='acme', path='src/'\n- workspace + projects mode: workspace='acme', projects='backend,shared', path='api/'"),
 		mcp.WithString("query",
 			mcp.Required(),
@@ -195,6 +209,7 @@ func (s *Server) registerTools() {
 
 	// grepai_trace_callers tool
 	traceCallersTool := mcp.NewTool("grepai_trace_callers",
+		readOnlyHint(),
 		mcp.WithDescription("Find all functions that call the specified symbol. Useful for understanding code dependencies before modifying a function."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -217,6 +232,7 @@ func (s *Server) registerTools() {
 
 	// grepai_trace_callees tool
 	traceCalleesTool := mcp.NewTool("grepai_trace_callees",
+		readOnlyHint(),
 		mcp.WithDescription("Find all functions called by the specified symbol. Useful for understanding what a function depends on."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -239,6 +255,7 @@ func (s *Server) registerTools() {
 
 	// grepai_trace_graph tool
 	traceGraphTool := mcp.NewTool("grepai_trace_graph",
+		readOnlyHint(),
 		mcp.WithDescription("Build a complete call graph around a symbol showing both callers and callees up to a specified depth."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -263,6 +280,7 @@ func (s *Server) registerTools() {
 	s.mcpServer.AddTool(traceGraphTool, s.handleTraceGraph)
 
 	refsReadersTool := mcp.NewTool("grepai_refs_readers",
+		readOnlyHint(),
 		mcp.WithDescription("Find readers of a property/state symbol (non-call data usage such as store.uid reads)."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -284,6 +302,7 @@ func (s *Server) registerTools() {
 	s.mcpServer.AddTool(refsReadersTool, s.handleRefsReaders)
 
 	refsWritersTool := mcp.NewTool("grepai_refs_writers",
+		readOnlyHint(),
 		mcp.WithDescription("Find writers of a property/state symbol (non-call data usage such as this.uid = ...)."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -305,6 +324,7 @@ func (s *Server) registerTools() {
 	s.mcpServer.AddTool(refsWritersTool, s.handleRefsWriters)
 
 	refsGraphTool := mcp.NewTool("grepai_refs_graph",
+		readOnlyHint(),
 		mcp.WithDescription("Build a property/state usage graph for a symbol by combining readers and writers."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -327,6 +347,7 @@ func (s *Server) registerTools() {
 
 	// grepai_index_status tool
 	indexStatusTool := mcp.NewTool("grepai_index_status",
+		readOnlyHint(),
 		mcp.WithDescription("Check the health and status of the grepai index. Returns statistics about indexed files, chunks, and configuration."),
 		mcp.WithBoolean("verbose", mcp.Description("Include additional debug details when available (optional).")),
 		mcp.WithString("format",
@@ -340,6 +361,7 @@ func (s *Server) registerTools() {
 
 	// grepai_list_workspaces tool
 	listWorkspacesTool := mcp.NewTool("grepai_list_workspaces",
+		readOnlyHint(),
 		mcp.WithDescription("List all available workspace names. Use this to discover valid values for tools that accept the workspace parameter."),
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
@@ -349,6 +371,7 @@ func (s *Server) registerTools() {
 
 	// grepai_list_projects tool
 	listProjectsTool := mcp.NewTool("grepai_list_projects",
+		readOnlyHint(),
 		mcp.WithDescription("List all projects within a workspace. Use this to discover project names and file paths relative to their project roots, which informs how to use the --path parameter in grepai_search."),
 		mcp.WithString("workspace",
 			mcp.Description("Name of the workspace to list projects for. When omitted, the server default workspace applies (from mcp-serve --workspace); call grepai_list_workspaces first to discover valid names"),
@@ -361,6 +384,7 @@ func (s *Server) registerTools() {
 
 	// grepai_rpg_search tool
 	rpgSearchTool := mcp.NewTool("grepai_rpg_search",
+		readOnlyHint(),
 		mcp.WithDescription("Search RPG nodes using Jaccard-based semantic matching with scope and kind filtering."),
 		mcp.WithString("query",
 			mcp.Required(),
@@ -389,6 +413,7 @@ func (s *Server) registerTools() {
 
 	// grepai_rpg_fetch tool
 	rpgFetchTool := mcp.NewTool("grepai_rpg_fetch",
+		readOnlyHint(),
 		mcp.WithDescription("Fetch detailed information about a specific RPG node including hierarchy, edges, and context."),
 		mcp.WithString("node_id",
 			mcp.Required(),
@@ -408,6 +433,7 @@ func (s *Server) registerTools() {
 
 	// grepai_rpg_explore tool
 	rpgExploreTool := mcp.NewTool("grepai_rpg_explore",
+		readOnlyHint(),
 		mcp.WithDescription("Explore the RPG graph using BFS traversal from a starting node with configurable depth and edge type filtering."),
 		mcp.WithString("start_node_id",
 			mcp.Required(),
@@ -439,6 +465,7 @@ func (s *Server) registerTools() {
 
 	// grepai_stats tool
 	statsTool := mcp.NewTool("grepai_stats",
+		readOnlyHint(),
 		mcp.WithDescription("Show token savings summary achieved by using grepai instead of grep-based workflows. Returns aggregated metrics from local stats."),
 		mcp.WithBoolean("history",
 			mcp.Description("Include per-day history breakdown (default: false)"),
@@ -656,11 +683,9 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 	}
 	defer st.Close()
 
-	// Create searcher with default config
-	searchCfg := config.SearchConfig{
-		Hybrid: config.HybridConfig{Enabled: false, K: 60},
-		Boost:  config.DefaultConfig().Search.Boost,
-	}
+	// Create searcher with the workspace's search config — hybrid is
+	// config-driven (workspace.yaml search.hybrid), never hardcoded here.
+	searchCfg := ws.EffectiveSearchConfig()
 	searcher := search.NewSearcher(st, emb, searchCfg)
 
 	// Construct full path prefix for database query. Database stores paths as:
