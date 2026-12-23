@@ -508,7 +508,9 @@ func (s *PostgresStore) DeleteProjectData(ctx context.Context, projectID string)
 // content hashes across the given project ids (the workspace baseline plus a
 // worktree's own scope in the batch-cache use case). project_id = ANY(...)
 // walks the existing (project_id, content_hash, embedding_cache_namespace)
-// index; rows are deduplicated by content hash keeping the first hit.
+// index; the DISTINCT ON has no ORDER BY, so each hash keeps an arbitrary
+// hit row, which is safe because rows sharing a hash and namespace carry
+// equivalent vectors.
 func (s *PostgresStore) LookupByContentHashes(ctx context.Context, projectIDs []string, hashes []string) (map[string][]float32, error) {
 	out := make(map[string][]float32)
 	if len(hashes) == 0 || len(projectIDs) == 0 {
