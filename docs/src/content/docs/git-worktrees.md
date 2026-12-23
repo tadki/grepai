@@ -125,3 +125,20 @@ The option is re-read on every discovery pass, so toggling it takes effect withi
 | "not a git repository" error | Ensure `git` is installed and the directory is a valid git worktree. |
 | Want shared indexing | Switch to `postgres` or `qdrant` backend for cross-worktree index sharing. |
 | Too many worktrees indexed / high memory | Set `watch.discover_worktrees: false` in the main worktree's config (see above), or prune stale worktrees with `git worktree remove` + `git worktree prune`. |
+
+### Workspace Mode vs Local Worktree Mode
+
+Everything above describes **single-project** mode: grepai runs inside your own checkout, and each linked worktree gets its `.grepai/` by copying the main worktree's. A shared **workspace** deployment works differently. With `grepai mcp-serve --workspace <name>` the MCP server is deployed separately from your checkouts: it answers from the index of the registered project directories and does not copy a local `.grepai/` into a worktree, so an agent's worktree checkout is not part of the workspace baseline.
+
+To search what a worktree itself contains, pass its absolute path as the `worktree` parameter of `grepai_search`:
+
+```text
+Tool: grepai_search
+Arguments: {"query": "authentication flow", "worktree": "/abs/path/to/worktree", "path": "src/"}
+```
+
+- The worktree is identified by its root path, not by the Worktree ID: the Worktree ID is the same for the main worktree and all linked worktrees, so it cannot tell them apart.
+- `file_path` values are absolute paths inside the worktree, and `path` is relative to the worktree root.
+- Each worktree's private index lives in the workspace store under the worktree root path as its project id, and is maintained by a separate `grepai watch-worktrees` process that reads the worktree files without writing into the worktree.
+- The index is recycled once the worktree directory is confirmed gone. A worktree that is still being indexed, or whose directory was removed, returns an error instead of results.
+- Only `grepai_search` supports `worktree`; the other MCP tools keep answering from the regular index. See [MCP Integration](/grepai/mcp/) for the parameter details.
