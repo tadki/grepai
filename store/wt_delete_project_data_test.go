@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -197,17 +198,29 @@ func TestWTDeleteProjectDataGuardsAndScope(t *testing.T) {
 		// The trigger function is keyed on this subtest's unique project id so
 		// it can never fire for another test's rows; cleanup uses its own
 		// connection because it runs after stX's pool is closed.
-		var suffix strings.Builder
-		for _, r := range wtX {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-				suffix.WriteRune(r)
-			}
+		//
+		// A short random hex suffix keeps both identifiers well under PG's
+		// 63-byte limit (spelling them out of the temp dir path would be
+		// silently truncated) and avoids collisions across runs; the DROP
+		// IF EXISTS statements make a re-run after a force-killed run safe.
+		suffixBytes := make([]byte, 6)
+		if _, err := rand.Read(suffixBytes); err != nil {
+			t.Fatalf("random probe suffix: %v", err)
 		}
-		fnName := "wt_fail_docs_delete_" + suffix.String()
-		trigName := "wt_fail_docs_delete_trg_" + suffix.String()
+		suffix := hex.EncodeToString(suffixBytes)
+		fnName := "wt_fail_docs_delete_" + suffix
+		trigName := "wt_fail_docs_delete_trg_" + suffix
 		maint, err := pgx.Connect(ctx, dsn)
 		if err != nil {
 			t.Fatalf("maintenance connection: %v", err)
+		}
+		if _, err := maint.Exec(ctx, fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON documents`, trigName)); err != nil {
+			_ = maint.Close(ctx)
+			t.Fatalf("drop stale probe trigger: %v", err)
+		}
+		if _, err := maint.Exec(ctx, fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName)); err != nil {
+			_ = maint.Close(ctx)
+			t.Fatalf("drop stale probe function: %v", err)
 		}
 		if _, err := maint.Exec(ctx, fmt.Sprintf(
 			`CREATE OR REPLACE FUNCTION %s() RETURNS trigger AS $wtprobe$

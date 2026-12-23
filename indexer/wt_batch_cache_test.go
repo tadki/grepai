@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -14,9 +15,10 @@ import (
 // takes.
 type wtCacheTrackingStore struct {
 	*store.GOBStore
-	batchCalls  int
-	singleCalls []string
-	vectors     map[string][]float32
+	batchCalls     int
+	batchHashLists [][]string
+	singleCalls    []string
+	vectors        map[string][]float32
 }
 
 func (c *wtCacheTrackingStore) LookupByContentHash(_ context.Context, contentHash string) ([]float32, bool, error) {
@@ -29,6 +31,7 @@ func (c *wtCacheTrackingStore) LookupByContentHash(_ context.Context, contentHas
 
 func (c *wtCacheTrackingStore) LookupByContentHashes(_ context.Context, hashes []string) (map[string][]float32, error) {
 	c.batchCalls++
+	c.batchHashLists = append(c.batchHashLists, append([]string(nil), hashes...))
 	out := make(map[string][]float32, len(hashes))
 	for _, h := range hashes {
 		if v, ok := c.vectors[h]; ok {
@@ -95,6 +98,9 @@ func TestWTLookupCachedEmbeddingsBatchPreferred(t *testing.T) {
 
 		if tracking.batchCalls != 1 {
 			t.Fatalf("batch lookup must be called exactly once, got %d", tracking.batchCalls)
+		}
+		if len(tracking.batchHashLists) != 1 || !reflect.DeepEqual(tracking.batchHashLists[0], []string{"hash-one", "hash-two"}) {
+			t.Fatalf("the batch query must carry the deduplicated hash list in encounter order, got %v", tracking.batchHashLists)
 		}
 		if len(tracking.singleCalls) != 0 {
 			t.Fatalf("per-chunk lookup must not be called when batch is available, got %v", tracking.singleCalls)
