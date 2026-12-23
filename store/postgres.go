@@ -472,6 +472,66 @@ func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash str
 	return vec.Slice(), true, nil
 }
 
+// DeleteProjectData removes every chunks and documents row belonging to a
+// single project id. It is the worktree recycling entry point: the guard
+// refuses empty ids and workspace-scoped ids so a bug can never wipe the
+// shared workspace baseline through this path.
+func (s *PostgresStore) DeleteProjectData(ctx context.Context, projectID string) error {
+	if projectID == "" {
+		return fmt.Errorf("refusing to delete project data: project id is empty")
+	}
+	if strings.HasPrefix(projectID, "workspace:") {
+		return fmt.Errorf("refusing to delete project data: %q is a workspace-scoped project id", projectID)
+	}
+
+	batch := &pgx.Batch{}
+	batch.Queue(`DELETE FROM chunks WHERE project_id = $1`, projectID)
+	batch.Queue(`DELETE FROM documents WHERE project_id = $1`, projectID)
+	results := s.pool.SendBatch(ctx, batch)
+	defer results.Close()
+	for i := 0; i < 2; i++ {
+		if _, err := results.Exec(); err != nil {
+			return fmt.Errorf("failed to delete project data for %q: %w", projectID, err)
+		}
+	}
+	return nil
+}
+
+// LookupByContentHashes returns cached embedding vectors for the requested
+// content hashes across the given project ids (the workspace baseline plus a
+// worktree's own scope in the batch-cache use case). project_id = ANY(...)
+// walks the existing (project_id, content_hash, embedding_cache_namespace)
+// index; rows are deduplicated by content hash keeping the first hit.
+func (s *PostgresStore) LookupByContentHashes(ctx context.Context, projectIDs []string, hashes []string) (map[string][]float32, error) {
+	out := make(map[string][]float32)
+	if len(hashes) == 0 || len(projectIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT DISTINCT ON (content_hash) content_hash, vector
+		 FROM chunks
+		 WHERE project_id = ANY($1) AND content_hash = ANY($2) AND embedding_cache_namespace = $3
+		   AND content_hash != '' AND vector IS NOT NULL`,
+		projectIDs, hashes, s.embeddingCacheNamespace,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lookup content hashes: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var hash string
+		var vec pgvector.Vector
+		if err := rows.Scan(&hash, &vec); err != nil {
+			return nil, fmt.Errorf("failed to scan content hash row: %w", err)
+		}
+		out[hash] = vec.Slice()
+	}
+
+	return out, rows.Err()
+}
+
 // buildEnsureVectorSQL returns a SQL block that alters the "chunks.vector" column
 // only if its current dimension differs from the specified one.
 func buildEnsureVectorSQL(dim int) string {
