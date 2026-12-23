@@ -798,6 +798,13 @@ func (idx *Indexer) remapChunksToSource(chunks []ChunkInfo, filePath, source str
 // cached vectors for chunks with matching content hashes. The returned map maps
 // chunk index to cached vector. Chunks not in the map need fresh embedding.
 func (idx *Indexer) lookupCachedEmbeddings(ctx context.Context, chunks []ChunkInfo) (map[int][]float32, int) {
+	// A batch-capable store answers the whole round in one query, which keeps
+	// the per-chunk round trips off remote backends; the per-hash path stays
+	// as the fallback for stores that only implement EmbeddingCache.
+	if batchCache, ok := idx.store.(store.BatchEmbeddingCache); ok {
+		return idx.lookupCachedEmbeddingsBatch(ctx, batchCache, chunks)
+	}
+
 	cache, ok := idx.store.(store.EmbeddingCache)
 	if !ok {
 		return nil, 0
@@ -814,6 +821,43 @@ func (idx *Indexer) lookupCachedEmbeddings(ctx context.Context, chunks []ChunkIn
 			continue
 		}
 		if found {
+			cached[i] = vec
+		}
+	}
+
+	return cached, len(cached)
+}
+
+// lookupCachedEmbeddingsBatch is the batch-preferred cache path: hashes are
+// deduplicated, resolved with a single batch call, and mapped back to every
+// chunk index sharing that hash.
+func (idx *Indexer) lookupCachedEmbeddingsBatch(ctx context.Context, batchCache store.BatchEmbeddingCache, chunks []ChunkInfo) (map[int][]float32, int) {
+	cached := make(map[int][]float32)
+
+	hashes := make([]string, 0, len(chunks))
+	seen := make(map[string]bool, len(chunks))
+	for _, chunk := range chunks {
+		if chunk.ContentHash == "" || seen[chunk.ContentHash] {
+			continue
+		}
+		seen[chunk.ContentHash] = true
+		hashes = append(hashes, chunk.ContentHash)
+	}
+	if len(hashes) == 0 {
+		return cached, 0
+	}
+
+	byHash, err := batchCache.LookupByContentHashes(ctx, hashes)
+	if err != nil {
+		log.Printf("Warning: batch cache lookup failed: %v", err)
+		return cached, 0
+	}
+
+	for i, chunk := range chunks {
+		if chunk.ContentHash == "" {
+			continue
+		}
+		if vec, ok := byHash[chunk.ContentHash]; ok {
 			cached[i] = vec
 		}
 	}
