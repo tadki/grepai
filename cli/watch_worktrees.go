@@ -666,11 +666,7 @@ func (d *wtDaemonChecker) snapshot() []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	exe := os.Getenv("MULTICA_CLI_PATH")
-	if exe == "" {
-		exe = "multica"
-	}
-	out, err := exec.CommandContext(ctx, exe, "daemon", "status", "--output", "json").Output() // #nosec G204 - executable comes from the platform-provided MULTICA_CLI_PATH env, every argument is a constant
+	out, err := exec.CommandContext(ctx, "multica", "daemon", "status", "--output", "json").Output()
 	if err != nil {
 		log.Printf("watch-worktrees: multica daemon status unavailable: %v", err)
 		d.taskIDs = nil
