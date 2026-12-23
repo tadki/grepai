@@ -183,3 +183,39 @@ func TestWTWorktreeReadyGateEmbedErrorAndSuccess(t *testing.T) {
 func hasSlashRootPrefix(path, rootSlash string) bool {
 	return len(path) >= len(rootSlash) && path[:len(rootSlash)] == rootSlash
 }
+
+// wtFailingEmbedder fails every Embed and EmbedBatch call so the decorator's
+// per-call counting contract is observable directly.
+type wtFailingEmbedder struct{ dims int }
+
+func (e *wtFailingEmbedder) Embed(_ context.Context, _ string) ([]float32, error) {
+	return nil, errors.New("single embed failed")
+}
+
+func (e *wtFailingEmbedder) EmbedBatch(_ context.Context, texts []string) ([][]float32, error) {
+	return nil, errors.New("batch embed failed")
+}
+
+func (e *wtFailingEmbedder) Dimensions() int { return e.dims }
+
+func (e *wtFailingEmbedder) Close() error { return nil }
+
+// TestWTEmbedErrorCounterCountsEmbedAndBatch pins the embed-error decorator's
+// counting contract: both the single-text and the batch entry points must
+// count their failures, or the ready marker would be written over a broken
+// first scan.
+func TestWTEmbedErrorCounterCountsEmbedAndBatch(t *testing.T) {
+	counter := newEmbedErrorCounter(&wtFailingEmbedder{dims: 3})
+	if _, err := counter.Embed(context.Background(), "text"); err == nil {
+		t.Fatal("Embed must surface its error")
+	}
+	if counter.errorCount() != 1 {
+		t.Fatalf("a failed Embed must be counted exactly once, count=%d", counter.errorCount())
+	}
+	if _, err := counter.EmbedBatch(context.Background(), []string{"a"}); err == nil {
+		t.Fatal("EmbedBatch must surface its error")
+	}
+	if counter.errorCount() != 2 {
+		t.Fatalf("a failed EmbedBatch must be counted too, count=%d", counter.errorCount())
+	}
+}

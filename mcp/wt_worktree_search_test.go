@@ -417,7 +417,7 @@ func TestWTWorktreeSearchReadyResultsAndPushdown(t *testing.T) {
 		if !strings.HasPrefix(r.FilePath, rootReady+"/") {
 			t.Fatalf("file_path must be an absolute path inside the worktree: %q", r.FilePath)
 		}
-		if strings.Contains(r.Content, "\n") && !strings.HasPrefix(r.Content, "File: "+r.FilePath+"\n") {
+		if firstLine := strings.SplitN(r.Content, "\n", 2)[0]; firstLine != "File: "+r.FilePath {
 			t.Fatalf("content first line must be rewritten to the absolute path: %q", r.Content)
 		}
 	}
