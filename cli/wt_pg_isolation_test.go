@@ -329,11 +329,9 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 			t.Fatalf("baseline query leaked a worktree row: %q", r.Chunk.FilePath)
 		}
 	}
-	if resSeed != nil {
-		for _, r := range resSeed {
-			if strings.Contains(r.Chunk.Content, "alphaBravo") {
-				t.Fatal("baseline query must not return worktree content")
-			}
+	for _, r := range resSeed {
+		if strings.Contains(r.Chunk.Content, "alphaBravo") {
+			t.Fatal("baseline query must not return worktree content")
 		}
 	}
 
