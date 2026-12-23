@@ -295,6 +295,21 @@ func TestWTWorktreeSearchPathAndRootValidation(t *testing.T) {
 	if text := resultText(t, res); strings.Contains(text, "scan root") {
 		t.Fatalf("valid sub-path must not fail scan-root validation: %s", text)
 	}
+
+	// "." and "./" address the worktree root itself: they must pass
+	// normalization and reach the gate, never surface as escape errors.
+	for _, dotPath := range []string{".", "./"} {
+		res, err := s.handleSearch(ctx, toolReq("grepai_search", map[string]any{"query": "q", "worktree": scanRoot + "/see-x/workdir/repo", "path": dotPath}))
+		if err != nil {
+			t.Fatalf("handleSearch with path=%q: %v", dotPath, err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("gate failure expected after path=%q normalization", dotPath)
+		}
+		if text := resultText(t, res); strings.Contains(text, "invalid path parameter") || strings.Contains(text, "escapes the worktree root") {
+			t.Fatalf("path=%q must not be treated as an escape: %s", dotPath, text)
+		}
+	}
 }
 
 // TestWTWorktreeSearchNotReadyGating covers SEE-1801 §SPEC-008's status gate:

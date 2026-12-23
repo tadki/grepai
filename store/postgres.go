@@ -475,7 +475,9 @@ func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash str
 // DeleteProjectData removes every chunks and documents row belonging to a
 // single project id. It is the worktree recycling entry point: the guard
 // refuses empty ids and workspace-scoped ids so a bug can never wipe the
-// shared workspace baseline through this path.
+// shared workspace baseline through this path. Both deletes run in one
+// explicit transaction — a half-recycled project (chunks gone, ready marker
+// still present) would defeat the query gate and leak stale BM25 rows.
 func (s *PostgresStore) DeleteProjectData(ctx context.Context, projectID string) error {
 	if projectID == "" {
 		return fmt.Errorf("refusing to delete project data: project id is empty")
@@ -484,15 +486,20 @@ func (s *PostgresStore) DeleteProjectData(ctx context.Context, projectID string)
 		return fmt.Errorf("refusing to delete project data: %q is a workspace-scoped project id", projectID)
 	}
 
-	batch := &pgx.Batch{}
-	batch.Queue(`DELETE FROM chunks WHERE project_id = $1`, projectID)
-	batch.Queue(`DELETE FROM documents WHERE project_id = $1`, projectID)
-	results := s.pool.SendBatch(ctx, batch)
-	defer results.Close()
-	for i := 0; i < 2; i++ {
-		if _, err := results.Exec(); err != nil {
-			return fmt.Errorf("failed to delete project data for %q: %w", projectID, err)
-		}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin project data deletion for %q: %w", projectID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
+
+	if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE project_id = $1`, projectID); err != nil {
+		return fmt.Errorf("failed to delete project chunks for %q: %w", projectID, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE project_id = $1`, projectID); err != nil {
+		return fmt.Errorf("failed to delete project documents for %q: %w", projectID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit project data deletion for %q: %w", projectID, err)
 	}
 	return nil
 }
