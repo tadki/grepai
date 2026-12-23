@@ -852,11 +852,23 @@ func pruneAllWorktreeData(ctx context.Context, dsn string, scanRoot string) (int
 
 	removed := 0
 	for _, pid := range candidates {
-		if _, err := conn.Exec(ctx, `DELETE FROM chunks WHERE project_id = $1`, pid); err != nil {
+		// Both deletes share one transaction per project: a partial prune
+		// (chunks gone, documents with the ready marker left) would defeat
+		// the query gate exactly like a partial recycle would.
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			return removed, fmt.Errorf("failed to begin prune transaction for %q: %w", pid, err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
+
+		if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE project_id = $1`, pid); err != nil {
 			return removed, fmt.Errorf("failed to prune chunks for %q: %w", pid, err)
 		}
-		if _, err := conn.Exec(ctx, `DELETE FROM documents WHERE project_id = $1`, pid); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE project_id = $1`, pid); err != nil {
 			return removed, fmt.Errorf("failed to prune documents for %q: %w", pid, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return removed, fmt.Errorf("failed to commit prune for %q: %w", pid, err)
 		}
 		log.Printf("watch-worktrees: pruned project %s", pid)
 		removed++
@@ -902,6 +914,21 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 	discoveryRounds, _ := cmd.Flags().GetInt("discovery-rounds")
 	logDirFlag, _ := cmd.Flags().GetString("log-dir")
 	pruneAll, _ := cmd.Flags().GetBool("prune-all")
+
+	// Non-positive durations would panic time.NewTicker in the watch loop;
+	// reject them before any database connection or PID lock is taken.
+	for _, guard := range []struct {
+		flag  string
+		value time.Duration
+	}{
+		{"scan-interval", scanInterval},
+		{"idle-interval", idleInterval},
+		{"confirm-interval", confirmInterval},
+	} {
+		if guard.value <= 0 {
+			return fmt.Errorf("--%s must be a positive duration, got %s", guard.flag, guard.value)
+		}
+	}
 
 	wsCfg, err := config.LoadWorkspaceConfig()
 	if err != nil {

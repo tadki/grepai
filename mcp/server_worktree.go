@@ -104,13 +104,15 @@ func normalizeWorktreeRelPath(pathParam, rootSlash string) (string, string, erro
 	relSlash := filepath.ToSlash(rel)
 	if relSlash != "" {
 		cleaned := path.Clean(relSlash)
-		if cleaned == ".." || cleaned == "." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 			return "", "", fmt.Errorf("invalid path parameter: %q escapes the worktree root", pathParam)
 		}
-		relSlash = strings.TrimPrefix(relSlash, "./")
-		relSlash = strings.TrimPrefix(relSlash, "/")
-		if relSlash == "." {
+		if cleaned == "." {
+			// "." and "./" address the worktree root itself: empty prefix.
 			relSlash = ""
+		} else {
+			relSlash = strings.TrimPrefix(relSlash, "./")
+			relSlash = strings.TrimPrefix(relSlash, "/")
 		}
 	}
 	if relSlash == "" {

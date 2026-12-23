@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // TestWTDeleteProjectDataGuardsAndScope covers SEE-1801 §SPEC-004:
@@ -163,4 +167,97 @@ func TestWTDeleteProjectDataGuardsAndScope(t *testing.T) {
 	if seedAfter.TotalFiles != seedBefore.TotalFiles || seedAfter.TotalChunks != seedBefore.TotalChunks {
 		t.Fatalf("baseline rows must be untouched: before=%+v after=%+v", seedBefore, seedAfter)
 	}
+
+	// Atomicity: if the documents DELETE fails, the chunks DELETE must roll
+	// back with it — a half-recycled project would keep its ready marker and
+	// the query gate would pass while the shared BM25 index still holds its
+	// rows. The trigger sabotages only this subtest's unique project id.
+	t.Run("failed documents delete rolls back chunks delete", func(t *testing.T) {
+		wtX := t.TempDir()
+		stX, err := NewPostgresStore(ctx, dsn, wtX, dims, ns)
+		if err != nil {
+			t.Fatalf("atomicity store: %v", err)
+		}
+		defer stX.Close()
+
+		if err := stX.SaveChunks(ctx, []Chunk{{
+			ID: wtX + "/src/a.go_0", FilePath: wtX + "/src/a.go", StartLine: 1, EndLine: 2,
+			Content: "atomicity probe", Vector: append([]float32(nil), vec...),
+			Hash: "x-hash", ContentHash: "hash-x0", UpdatedAt: time.Now(),
+		}}); err != nil {
+			t.Fatalf("seed atomicity chunk: %v", err)
+		}
+		if err := stX.SaveDocument(ctx, Document{Path: wtX + "/src/a.go", Hash: "x-hash", ChunkIDs: []string{wtX + "/src/a.go_0"}}); err != nil {
+			t.Fatalf("seed atomicity document: %v", err)
+		}
+		if err := stX.SaveDocument(ctx, Document{Path: wtX + "/" + "__wt_ready__", Hash: "x-ready", ChunkIDs: []string{}}); err != nil {
+			t.Fatalf("seed atomicity marker: %v", err)
+		}
+
+		// The trigger function is keyed on this subtest's unique project id so
+		// it can never fire for another test's rows; cleanup uses its own
+		// connection because it runs after stX's pool is closed.
+		var suffix strings.Builder
+		for _, r := range wtX {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				suffix.WriteRune(r)
+			}
+		}
+		fnName := "wt_fail_docs_delete_" + suffix.String()
+		trigName := "wt_fail_docs_delete_trg_" + suffix.String()
+		maint, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("maintenance connection: %v", err)
+		}
+		if _, err := maint.Exec(ctx, fmt.Sprintf(
+			`CREATE OR REPLACE FUNCTION %s() RETURNS trigger AS $wtprobe$
+			BEGIN
+				IF OLD.project_id = '%s' THEN
+					RAISE EXCEPTION 'wt atomicity probe refuses documents delete';
+				END IF;
+				RETURN OLD;
+			END;
+			$wtprobe$ LANGUAGE plpgsql`, fnName, wtX)); err != nil {
+			_ = maint.Close(ctx)
+			t.Fatalf("create probe function: %v", err)
+		}
+		if _, err := maint.Exec(ctx, fmt.Sprintf(
+			`CREATE TRIGGER %s BEFORE DELETE ON documents FOR EACH ROW EXECUTE FUNCTION %s()`, trigName, fnName)); err != nil {
+			_ = maint.Close(ctx)
+			t.Fatalf("create probe trigger: %v", err)
+		}
+		t.Cleanup(func() {
+			dropConn, err := pgx.Connect(context.Background(), dsn)
+			if err != nil {
+				t.Errorf("cleanup: failed to connect for trigger drop: %v", err)
+				return
+			}
+			defer dropConn.Close(context.Background())
+			if _, err := dropConn.Exec(context.Background(), fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON documents`, trigName)); err != nil {
+				t.Errorf("cleanup: drop trigger: %v", err)
+			}
+			if _, err := dropConn.Exec(context.Background(), fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName)); err != nil {
+				t.Errorf("cleanup: drop function: %v", err)
+			}
+		})
+
+		err = stX.DeleteProjectData(ctx, wtX)
+		if err == nil {
+			t.Fatal("DeleteProjectData must fail when the documents delete is sabotaged")
+		}
+
+		statsX, err := stX.GetStats(ctx)
+		if err != nil {
+			t.Fatalf("atomicity stats after failed recycle: %v", err)
+		}
+		if statsX.TotalChunks != 1 {
+			t.Fatalf("the chunks delete must roll back with the failed documents delete, stats=%+v", statsX)
+		}
+		if doc, err := stX.GetDocument(ctx, wtX+"/src/a.go"); err != nil || doc == nil {
+			t.Fatalf("documents row must survive the rolled-back recycle: doc=%v err=%v", doc, err)
+		}
+		if doc, err := stX.GetDocument(ctx, wtX+"/__wt_ready__"); err != nil || doc == nil {
+			t.Fatalf("ready marker must survive the rolled-back recycle: doc=%v err=%v", doc, err)
+		}
+	})
 }
