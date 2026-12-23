@@ -181,7 +181,7 @@ func (s *Server) registerTools() {
 	// grepai_search tool
 	searchTool := mcp.NewTool("grepai_search",
 		readOnlyHint(),
-		mcp.WithDescription("Semantic code search. Search your codebase using natural language queries. Returns the most relevant code chunks with file paths, line numbers, and similarity scores.\n\nWorkspace search is cross-project: without projects it spans every project of the workspace and result paths carry a <workspace>/<project>/ prefix; with projects=<name> results are scoped to those projects with paths relative to each project root. Omitted workspace resolves to the server default workspace (from mcp-serve --workspace).\n\nExamples:\n- workspace-only mode: workspace='acme', path='src/'\n- workspace + projects mode: workspace='acme', projects='backend,shared', path='api/'"),
+		mcp.WithDescription("Semantic code search. Search your codebase using natural language queries. Returns the most relevant code chunks with file paths, line numbers, and similarity scores.\n\nWorkspace search is cross-project: without projects it spans every project of the workspace and result paths carry a <workspace>/<project>/ prefix; with projects=<name> results are scoped to those projects. In workspace modes, returned file_path values carry the '<workspace>/<project>/' prefix (while path filters remain relative to each project root). Omitted workspace resolves to the server default workspace (from mcp-serve --workspace).\n\nWorktree search: pass worktree='<absolute path>' to search only that worktree's private index (including indexed worktree changes); returned file_path values are absolute paths inside that worktree. Omitting worktree searches the workspace baseline.\n\nExamples:\n- workspace-only mode: workspace='acme', path='src/'\n- workspace + projects mode: workspace='acme', projects='backend,shared', path='api/'\n- worktree mode: worktree='/abs/path/to/worktree', path='src/'"),
 		mcp.WithString("query",
 			mcp.Required(),
 			mcp.Description("Natural language search query (e.g., 'user authentication flow', 'error handling middleware')"),
@@ -196,13 +196,16 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("path",
-			mcp.Description("Path prefix to filter results, always relative to a project root — never a project name prefix (use 'src/', not 'myproject/src'). When projects is set, path is relative to each selected project root (not workspace root)."),
+			mcp.Description("Path prefix to filter results, always relative to a project root — never a project name prefix (use 'src/', not 'myproject/src'). When projects is set, path is relative to each selected project root (not workspace root). When worktree is set, path is relative to that worktree root."),
 		),
 		mcp.WithString("workspace",
 			mcp.Description("Workspace name for cross-project search. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("projects",
 			mcp.Description("Comma-separated list of project names to search within workspace (requires workspace)"),
+		),
+		mcp.WithString("worktree",
+			mcp.Description("Optional absolute path to a worktree directory (the worktree root or any path inside it). When set, searches only that worktree's private index and returns absolute file_path values; path is relative to the worktree root. Do not combine with workspace or projects. When omitted, behaves as a normal workspace search."),
 		),
 	)
 	s.mcpServer.AddTool(searchTool, s.handleSearch)
@@ -503,6 +506,12 @@ func (s *Server) handleSearch(ctx context.Context, request mcp.CallToolRequest) 
 	// Validate format
 	if format != "json" && format != "toon" {
 		return mcp.NewToolResultError("format must be 'json' or 'toon'"), nil
+	}
+
+	// Worktree mode: a non-empty worktree parameter routes the whole request
+	// to the worktree handler before any workspace default applies.
+	if request.GetString("worktree", "") != "" {
+		return s.handleWorktreeSearch(ctx, request)
 	}
 
 	// Workspace mode
