@@ -26,7 +26,7 @@ grepai includes a built-in MCP (Model Context Protocol) server that allows AI ag
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `grepai_search` | Semantic code search | `query` (required), `limit` (default: 10), `compact` (default: false) |
+| `grepai_search` | Semantic code search | `query` (required), `limit` (default: 10), `compact` (default: false), `format` (`json` or `toon`), `path`, `workspace`, `projects`, `worktree` (optional) |
 | `grepai_trace_callers` | Find callers of a symbol | `symbol` (required), `workspace`, `project`, `compact` (default: false) |
 | `grepai_trace_callees` | Find callees of a symbol | `symbol` (required), `workspace`, `project`, `compact` (default: false) |
 | `grepai_trace_graph` | Build complete call graph | `symbol` (required), `workspace`, `project`, `depth` (default: 2) |
@@ -162,6 +162,17 @@ With `--workspace`, the server skips auto-detection and uses the specified works
 
 If no local `.grepai/` project is found but global workspaces are configured, `grepai mcp-serve` can still start without `--workspace`. In that mode, tools can receive `workspace` dynamically in each request.
 
+### Searching a Git Worktree
+
+`grepai_search` has two modes, selected by the optional `worktree` parameter:
+
+- **Without `worktree`**: the regular search described above. In workspace mode the returned `file_path` values carry the `<workspace>/<project>/` prefix, and `path` is relative to each project root.
+- **With `worktree`**: only that worktree's private index is searched, so results reflect the worktree's own branch changes rather than the workspace baseline. Pass `worktree=<absolute path>` — the worktree root, or any path inside it (a sub-path is resolved back to the root through its `/workdir/<repo>/` segment). The returned `file_path` values are absolute paths inside the worktree, and `path` is a prefix relative to the worktree root. Do not combine `worktree` with `workspace` or `projects`: a worktree is always searched alone.
+
+The path must be absolute and lie under a scan root allowed by the MCP server (`GREPAI_WORKTREE_SCAN_ROOT`, default `/home/jerry/multica_workspaces`). Worktree indexes are maintained by the separate `grepai watch-worktrees` command and only exist for repositories registered in the workspace. A worktree is searchable only while its index is marked ready: the marker is written after a scan that finishes without embedding errors and is removed while a reconciliation round is running. Otherwise the tool returns an error containing `worktree_indexing` (retry shortly) or `worktree_not_indexed_or_recycled` (never indexed, or the worktree directory was removed).
+
+Only `grepai_search` accepts `worktree`. The `grepai_trace_*`, `grepai_refs_*` and `grepai_rpg_*` tools have no `worktree` parameter and keep using the regular index. See [Git Worktrees](/grepai/git-worktrees/) for how this relates to single-project worktree support.
+
 ## Usage
 
 Once configured, AI agents can use grepai tools directly:
@@ -171,6 +182,13 @@ Once configured, AI agents can use grepai tools directly:
 ```text
 Tool: grepai_search
 Arguments: {"query": "user authentication flow", "limit": 5}
+```
+
+**Worktree search example:**
+
+```text
+Tool: grepai_search
+Arguments: {"query": "user authentication flow", "worktree": "/abs/path/to/worktree", "path": "src/"}
 ```
 
 **Trace callers example:**
