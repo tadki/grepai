@@ -67,10 +67,10 @@ A fast discovery tick (--discovery-interval, default 1s) picks up new
 worktree directories within seconds; active worktrees run a zero-watermark
 hash reconciliation every --scan-interval (default 10s); worktrees whose
 task ended drop to the idle cadence (--idle-interval, default 5m); a
-worktree directory that is confirmed gone twice is recycled from the shared
-store; a worktree whose last use (query or active task) is older than
---idle-ttl is recycled even if its directory still exists. The first
-completed scan of a worktree writes the __wt_ready__ marker that
+worktree directory that is confirmed gone twice is recycled from its
+dedicated index tables; a worktree whose last use (query or active task)
+is older than --idle-ttl is recycled even if its directory still exists.
+The first completed scan of a worktree writes the __wt_ready__ marker that
 grepai_search's worktree mode requires before answering.
 
 Single-instance by construction: the PID lock file lives in the dedicated log
