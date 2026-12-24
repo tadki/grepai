@@ -81,6 +81,10 @@ func ensureWorktreeSchema(ctx context.Context, pool *pgxpool.Pool, dimensions in
 		)`, WorktreeChunksTable, dimensions),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_project ON %s(project_id)`, WorktreeChunksTable, WorktreeChunksTable),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_file ON %s(project_id, file_path)`, WorktreeChunksTable, WorktreeChunksTable),
+		// Same-shape partial index as the baseline chunks table so the
+		// content-hash embedding-cache lookups stop scanning the whole scope
+		// (§SEE-1808 H2 §SPEC-022).
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_content_cache ON %s(project_id, content_hash, embedding_cache_namespace) WHERE content_hash != ''`, WorktreeChunksTable, WorktreeChunksTable),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			path TEXT NOT NULL,
 			project_id TEXT NOT NULL,
@@ -691,15 +695,31 @@ func (s *WorktreePostgresStore) SeedFromBaseline(ctx context.Context, baselinePr
 		return 0, 0, fmt.Errorf("failed to seed chunks from baseline: %w", err)
 	}
 
-	// COALESCE guards the array_agg-over-zero-rows NULL for a baseline
-	// document with an empty chunk_ids array; seeded rows must satisfy the
-	// worktree table's NOT NULL constraint exactly like indexer-written rows.
+	// The baseline documents' chunk_ids hold the indexer's raw per-file chunk
+	// ids, which the baseline prefix store never rewrote (its SaveDocument
+	// leaves ChunkIDs untouched) — so an element may carry the checkout's
+	// relative path, an absolute path, or an already-prefixed path. Blindly
+	// slicing off len(prefix) characters mangles them (§SEE-1808 H2
+	// §SPEC-022). Worktree documents store the relative form
+	// "<rel>_<suffix>" (what worktreePrefixStore-written docs carry), so each
+	// element is normalised to exactly that: find the document's relative
+	// path inside the id and keep it plus its suffix verbatim; ids that do
+	// not contain the relative path are kept as-is. COALESCE guards the
+	// array_agg-over-zero-rows NULL for an empty chunk_ids array.
 	docRes, err := tx.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s (path, project_id, hash, mod_time, chunk_ids)
-		SELECT $2 || '/' || substring(path from length($3) + 1), $2, hash, mod_time,
-		       COALESCE((SELECT array_agg($2 || '/' || substring(cid from length($3) + 1)) FROM unnest(chunk_ids) AS cid), '{}'::TEXT[])
-		FROM documents
-		WHERE project_id = $1 AND path LIKE $3 || '%%'
+		SELECT $2 || '/' || r.rel, $2, doc.hash, doc.mod_time,
+		       COALESCE(agg.cids, '{}'::TEXT[])
+		FROM documents doc
+		CROSS JOIN LATERAL (SELECT substring(doc.path from length($3) + 1) AS rel) r
+		CROSS JOIN LATERAL (
+			SELECT array_agg(
+				CASE WHEN strpos(cid, r.rel) > 0
+				     THEN r.rel || substr(cid, strpos(cid, r.rel) + length(r.rel))
+				     ELSE cid END) AS cids
+			FROM unnest(doc.chunk_ids) AS cid
+		) agg
+		WHERE doc.project_id = $1 AND doc.path LIKE $3 || '%%'
 		ON CONFLICT (project_id, path) DO NOTHING`, WorktreeDocumentsTable),
 		baselineProjectID, s.projectID, baselinePathPrefix,
 	)

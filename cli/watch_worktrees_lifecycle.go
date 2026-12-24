@@ -115,11 +115,35 @@ func (w *wtWatcher) round(ctx context.Context) {
 	w.touchActiveLocked(now)
 	states = w.idleSweepLocked(ctx, now, states)
 	states = w.dropUnadoptablePendingLocked(states, statesOK, allowed)
-	duePriority, dueRest, ok := w.classifyRootsLocked(ctx, states, statesOK, allowed)
+	due, ok := w.classifyRootsLocked(ctx, states, statesOK, allowed)
 	if !ok {
 		return
 	}
-	w.dispatchDueLocked(ctx, append(append([]string(nil), duePriority...), dueRest...))
+	w.dispatchDueLocked(ctx, due)
+}
+
+// wtDueScope is one dispatch candidate for this round (§SEE-1808 H2
+// §SPEC-017): priority scopes (a freshly adopted worktree or a pending
+// scope) go before regular reconciles, and within the same priority the
+// scope that has gone longest without a reconcile is dispatched first.
+type wtDueScope struct {
+	root     string
+	priority bool
+	since    time.Time
+}
+
+// sortDueScopes orders dispatch candidates: priority first, then oldest
+// last-reconcile time (zero = never), then root path for determinism.
+func sortDueScopes(due []wtDueScope) {
+	sort.SliceStable(due, func(i, j int) bool {
+		if due[i].priority != due[j].priority {
+			return due[i].priority
+		}
+		if !due[i].since.Equal(due[j].since) {
+			return due[i].since.Before(due[j].since)
+		}
+		return due[i].root < due[j].root
+	})
 }
 
 // prepareRoundRegistryLocked reads the registry states once per round and
@@ -220,7 +244,7 @@ func (w *wtWatcher) dropUnadoptablePendingLocked(states map[string]string, state
 // adopts new worktrees. It returns the due lists — newly discovered and
 // pending scopes first; ok is false when the confirm sleep was interrupted
 // and the round must abort without dispatching. Caller must hold w.mu.
-func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]string, statesOK bool, allowed map[string]bool) (duePriority, dueRest []string, ok bool) {
+func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]string, statesOK bool, allowed map[string]bool) (due []wtDueScope, ok bool) {
 	ok = true
 
 	roots := map[string]bool{}
@@ -271,7 +295,7 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 				continue
 			}
 			if err := w.env.sleepFunc(ctx, w.confirmInterval); err != nil {
-				return nil, nil, false
+				return nil, false
 			}
 			now := w.env.nowFunc()
 			if _, err := w.env.statFunc(root); err == nil {
@@ -307,12 +331,15 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 				interval = w.scanInterval
 			}
 			if ts.lastReconcileAt.IsZero() || now.Sub(ts.lastReconcileAt) >= interval {
-				ts.lastReconcileAt = now
-				if states[root] == store.WorktreeStatePending {
-					duePriority = append(duePriority, root)
-				} else {
-					dueRest = append(dueRest, root)
-				}
+				// Due — but do NOT stamp lastReconcileAt here: the stamp
+				// happens only when the scope actually gets a worker slot
+				// (§SEE-1808 H2 §SPEC-017). A due scope that misses this
+				// round's slots stays due for the very next tick.
+				due = append(due, wtDueScope{
+					root:     root,
+					priority: states[root] == store.WorktreeStatePending,
+					since:    ts.lastReconcileAt,
+				})
 			}
 			continue
 		}
@@ -329,11 +356,13 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 				delete(w.seenCount, root)
 				continue
 			}
-			w.tracked[root] = &wtTrackState{lastReconcileAt: now}
+			// lastReconcileAt stays zero until the dispatch actually happens,
+			// keeping an un-served admission due on every tick (§SPEC-017).
+			w.tracked[root] = &wtTrackState{}
 			log.Printf("watch-worktrees: adopted existing index for %s (idle, state: %s)", root, states[root])
 			if states[root] == store.WorktreeStatePending {
 				// The rebuild was already requested — run it this round.
-				duePriority = append(duePriority, root)
+				due = append(due, wtDueScope{root: root, priority: true})
 			}
 			continue
 		}
@@ -356,13 +385,13 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 			states[root] = store.WorktreeStatePending
 			log.Printf("watch-worktrees: re-armed %s (task reactivated)", root)
 		}
-		// The adoption round runs the first scan itself; stamping
-		// lastReconcileAt now keeps the active/idle cadence correct after it.
-		w.tracked[root] = &wtTrackState{lastReconcileAt: now}
+		// Adopted with a zero lastReconcileAt: due until a worker slot
+		// actually dispatches it (§SPEC-017).
+		w.tracked[root] = &wtTrackState{}
 		log.Printf("watch-worktrees: adopted %s (active, state: %s)", root, states[root])
-		duePriority = append(duePriority, root)
+		due = append(due, wtDueScope{root: root, priority: true})
 	}
-	return duePriority, dueRest, ok
+	return due, ok
 }
 
 // dispatchDueLocked dispatches the due scopes without waiting: each task
@@ -372,19 +401,28 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 // is never re-entered. Slotted tasks released the marker on every exit path,
 // panics included, and the discovery loop keeps ticking while embeds run
 // (§SEE-1808 H1 goal 1). Caller must hold w.mu.
-func (w *wtWatcher) dispatchDueLocked(ctx context.Context, due []string) {
-	for _, root := range due {
-		if w.inflight[root] {
+func (w *wtWatcher) dispatchDueLocked(ctx context.Context, due []wtDueScope) {
+	// Priority scopes first, oldest-last-reconcile first within a priority
+	// (§SPEC-017): a due scope that misses the slots keeps its un-stamped
+	// lastReconcileAt and is picked up by the next tick.
+	sortDueScopes(due)
+	for _, d := range due {
+		if w.inflight[d.root] {
 			continue
 		}
 		select {
 		case w.sem <- struct{}{}:
 		default:
-			// All worker slots are busy; the rest of the due list waits for
-			// the next tick instead of queueing behind long embeds.
+			// All worker slots are busy; the rest of the due list stays due
+			// for the next tick instead of queueing behind long embeds.
 			return
 		}
-		w.inflight[root] = true
+		w.inflight[d.root] = true
+		// Stamp only what was actually dispatched — never at classify time
+		// (§SPEC-017).
+		if ts, ok := w.tracked[d.root]; ok {
+			ts.lastReconcileAt = w.env.nowFunc()
+		}
 		go func(r string) {
 			defer func() {
 				if p := recover(); p != nil {
@@ -398,7 +436,7 @@ func (w *wtWatcher) dispatchDueLocked(ctx context.Context, due []string) {
 			if err := w.env.reconcileFunc(ctx, r); err != nil {
 				log.Printf("watch-worktrees: reconcile %s failed: %v", r, err)
 			}
-		}(root)
+		}(d.root)
 	}
 }
 

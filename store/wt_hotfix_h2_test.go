@@ -1,0 +1,167 @@
+package store
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// TestWTSSeedKeepsRelativeChunkIDs covers §SPEC-022(a): seeded documents keep
+// their chunk_ids in the same relative "<rel>_<suffix>" form the
+// worktreePrefixStore writes (it never rewrites ChunkIDs) — baseline ids that
+// carry an absolute path, a baseline-prefixed path, or a plain relative path
+// all normalise to that form with the relative path and its suffix intact,
+// never blindly sliced by the baseline prefix length.
+func TestWTSSeedKeepsRelativeChunkIDs(t *testing.T) {
+	dsn := wtStoreTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const dims = 3
+	const ns = "wt-chunkids-seed-namespace"
+	const baselineProject = "workspace:Seed"
+	const baselinePrefix = "Seed/proj-chunkids/"
+
+	baseline, err := NewPostgresStore(ctx, dsn, baselineProject, dims, ns)
+	if err != nil {
+		t.Fatalf("baseline store: %v", err)
+	}
+	defer baseline.Close()
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = baseline.pool.Exec(cctx, `DELETE FROM chunks WHERE project_id=$1 AND hash LIKE 'ckid-%'`, baselineProject)
+		_, _ = baseline.pool.Exec(cctx, `DELETE FROM documents WHERE project_id=$1 AND hash LIKE 'ckid-%'`, baselineProject)
+	})
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	// Four documents whose chunk_ids cover the shapes the baseline store
+	// actually holds: plain relative (the common case, including re-chunk
+	// sub-blocks), absolute checkout path, and already-prefixed.
+	docs := []struct {
+		rel      string
+		chunkIDs []string
+	}{
+		{
+			rel:      "src/main.go",
+			chunkIDs: []string{"src/main.go_0", "src/main.go_1_2"},
+		},
+		{
+			rel:      "deep/dir/tool/4/diag.md",
+			chunkIDs: []string{"/Users/someone/tools/workspace/deep/dir/tool/4/diag.md_0"},
+		},
+		{
+			rel:      "pkg/util.go",
+			chunkIDs: []string{"Seed/proj-chunkids/pkg/util.go_0"},
+		},
+		{
+			rel:      "empty.go",
+			chunkIDs: []string{},
+		},
+	}
+	for i, d := range docs {
+		path := baselinePrefix + d.rel
+		// One chunk row per document so the seed's chunks copy is satisfied
+		// (ids are the canonical prefixed form the seed's chunks INSERT
+		// expects).
+		if len(d.chunkIDs) > 0 {
+			chunkID := path + "_0"
+			if err := baseline.SaveChunks(ctx, []Chunk{{
+				ID: chunkID, FilePath: path, StartLine: 1, EndLine: 2,
+				Content: "chunk id seed probe " + d.rel, Vector: []float32{1, 0, 0},
+				Hash: "ckid-h-" + d.rel, ContentHash: "ckid-c-" + d.rel, UpdatedAt: now,
+			}}); err != nil {
+				t.Fatalf("seed baseline chunk %d: %v", i, err)
+			}
+		}
+		if err := baseline.SaveDocument(ctx, Document{
+			Path: path, Hash: "ckid-h-" + d.rel, ModTime: now, ChunkIDs: d.chunkIDs,
+		}); err != nil {
+			t.Fatalf("seed baseline doc %d: %v", i, err)
+		}
+	}
+
+	root := "/tmp/see1808-ckid-" + wtRandomSuffix(t)
+	st := wtStoreTestStore(t, ctx, dsn, root, dims, ns)
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = st.DeleteProjectData(cctx, root)
+	})
+
+	if _, _, err := st.SeedFromBaseline(ctx, baselineProject, baselinePrefix); err != nil {
+		t.Fatalf("SeedFromBaseline: %v", err)
+	}
+
+	want := map[string][]string{
+		"src/main.go":             {"src/main.go_0", "src/main.go_1_2"},
+		"deep/dir/tool/4/diag.md": {"deep/dir/tool/4/diag.md_0"},
+		"pkg/util.go":             {"pkg/util.go_0"},
+		"empty.go":                {},
+	}
+	for rel, wantIDs := range want {
+		doc, err := st.GetDocument(ctx, root+"/"+rel)
+		if err != nil || doc == nil {
+			t.Fatalf("seeded document %s: doc=%v err=%v", rel, doc, err)
+		}
+		if len(doc.ChunkIDs) != len(wantIDs) {
+			t.Fatalf("document %s chunk_ids = %v, want %v", rel, doc.ChunkIDs, wantIDs)
+		}
+		for i := range wantIDs {
+			if doc.ChunkIDs[i] != wantIDs[i] {
+				t.Fatalf("document %s chunk_ids = %v, want %v", rel, doc.ChunkIDs, wantIDs)
+			}
+		}
+	}
+}
+
+// TestWTSWorktreeChunksHaveContentCacheIndex covers §SPEC-022(b): the
+// dedicated chunks table carries a partial (project_id, content_hash,
+// embedding_cache_namespace) index shaped like the baseline table's, so
+// embedding-cache lookups do not scan a whole scope's heap.
+func TestWTSWorktreeChunksHaveContentCacheIndex(t *testing.T) {
+	dsn := wtStoreTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Opening a worktree store ensures the schema.
+	_ = wtStoreTestStore(t, ctx, dsn, "/tmp/see1808-idx-probe", 3, "wt-index-namespace")
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+
+	rows, err := conn.Query(ctx,
+		`SELECT indexname, indexdef FROM pg_indexes
+		 WHERE schemaname = 'public' AND tablename = 'grepai_worktree_chunks'`)
+	if err != nil {
+		t.Fatalf("query pg_indexes: %v", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			t.Fatalf("scan index row: %v", err)
+		}
+		lower := strings.ToLower(def)
+		if strings.Contains(lower, "content_hash") &&
+			strings.Contains(lower, "embedding_cache_namespace") &&
+			strings.Contains(lower, "project_id") &&
+			strings.Contains(lower, "where") &&
+			strings.Contains(lower, "content_hash") {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate indexes: %v", err)
+	}
+	if !found {
+		t.Fatal("grepai_worktree_chunks must carry a partial (project_id, content_hash, embedding_cache_namespace) index")
+	}
+}

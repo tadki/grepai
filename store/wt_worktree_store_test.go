@@ -610,8 +610,13 @@ func TestWTSSeedFromBaselineCopiesVectorsAndDocs(t *testing.T) {
 	if err != nil || doc == nil {
 		t.Fatalf("seeded document: doc=%v err=%v", doc, err)
 	}
-	if len(doc.ChunkIDs) != 2 || doc.ChunkIDs[0] != root+"/src/main.go_0" || doc.ChunkIDs[1] != root+"/src/main.go_1_2" {
-		t.Fatalf("seeded chunk_ids must be prefix-swapped: %v", doc.ChunkIDs)
+	// §SPEC-022(a) (H2): seeded documents keep chunk_ids in the same
+	// relative "<rel>_<suffix>" form worktreePrefixStore-written documents
+	// carry (its SaveDocument never rewrites ChunkIDs); the pre-H2
+	// prefix-swapped form was a mangling bug when baseline ids were not
+	// baseline-prefixed. This supersedes the old §SPEC-005 assertion.
+	if len(doc.ChunkIDs) != 2 || doc.ChunkIDs[0] != "src/main.go_0" || doc.ChunkIDs[1] != "src/main.go_1_2" {
+		t.Fatalf("seeded chunk_ids must keep the relative form verbatim: %v", doc.ChunkIDs)
 	}
 	if doc.Hash != "seedcopy-h0" {
 		t.Fatalf("seeded document hash mismatch: %+v", doc)
