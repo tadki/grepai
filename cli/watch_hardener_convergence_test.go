@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,9 @@ func TestRuntimeInitBuildFullFailAborts(t *testing.T) {
 // branch: a file the walker lists but ScanFile cannot read must be collected
 // as a strict failure and abort startup (kills mutant F11-strict-scan-ignored).
 func TestWorkspaceWatchStrictScanStageScanFileFail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod-based unreadable-file simulation is POSIX-only; windows cannot make a file unreadable via mode bits")
+	}
 	base := t.TempDir()
 	proj := filepath.Join(base, "proj")
 	if err := os.MkdirAll(proj, 0o755); err != nil {

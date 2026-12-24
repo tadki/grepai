@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -190,7 +191,15 @@ func TestResolveMCPTargetFlows(t *testing.T) {
 
 	// Priority 3: cwd project root.
 	root, wsName, err := resolveMCPTarget("", "")
-	if err != nil || wsName != "" || filepath.Clean(root) != filepath.Clean(projectRoot) {
+	wantRoot := filepath.Clean(projectRoot)
+	if runtime.GOOS == "windows" {
+		// t.TempDir can hand out 8.3 short names (RUNNER~1) while the cwd
+		// resolution reports the long path; compare resolved forms.
+		if resolved, resolveErr := filepath.EvalSymlinks(wantRoot); resolveErr == nil {
+			wantRoot = filepath.Clean(resolved)
+		}
+	}
+	if err != nil || wsName != "" || filepath.Clean(root) != wantRoot {
 		t.Fatalf("cwd resolution root=%q ws=%q err=%v", root, wsName, err)
 	}
 

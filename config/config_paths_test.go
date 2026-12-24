@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -111,8 +112,16 @@ func TestFindProjectRootWithGit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindProjectRootWithGit: %v", err)
 	}
-	if filepath.Clean(root) != filepath.Clean(base) {
-		t.Fatalf("root = %q, want %q", root, base)
+	want := filepath.Clean(base)
+	if runtime.GOOS == "windows" {
+		// t.TempDir can hand out 8.3 short names (RUNNER~1) while git reports
+		// the long path; compare against the resolved long form.
+		if resolved, resolveErr := filepath.EvalSymlinks(want); resolveErr == nil {
+			want = filepath.Clean(resolved)
+		}
+	}
+	if filepath.Clean(root) != want {
+		t.Fatalf("root = %q, want %q", root, want)
 	}
 	if info == nil {
 		t.Fatal("expected git detect info in a git repo")

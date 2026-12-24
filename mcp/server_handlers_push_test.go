@@ -123,7 +123,11 @@ func TestHandleListProjectsNotFoundHint(t *testing.T) {
 
 // TestHandleListWorkspacesEmpty covers the no-config branch.
 func TestHandleListWorkspacesEmpty(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// os.UserHomeDir reads USERPROFILE on windows; without the override the
+	// "empty list" assertion would see other tests' shared workspace.yaml.
+	t.Setenv("USERPROFILE", home)
 	s := &Server{}
 	res, err := s.handleListWorkspaces(context.Background(), toolReq("grepai_list_workspaces", nil))
 	if err != nil || res.IsError {

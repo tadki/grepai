@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -272,7 +273,10 @@ func TestWorkspaceWatchSelectedRuntimeInitSuccessPath(t *testing.T) {
 	if len(runtimes) != 1 || len(watchers) != 1 {
 		t.Fatalf("runtimes=%d watchers=%d, want 1/1", len(runtimes), len(watchers))
 	}
-	runtime := runtimes[filepath.Clean(proj)]
+	// The runtimes map is keyed by canonicalPath(project.Path); look the
+	// runtime up the same way (windows TempDir short names differ from the
+	// canonical long path).
+	runtime := runtimes[canonicalPath(proj)]
 	if runtime == nil {
 		t.Fatal("runtime missing for initialized project")
 	}
@@ -377,6 +381,9 @@ func TestWorkspaceWatchServingOnlyStatusClassification(t *testing.T) {
 func TestShowWorkspaceStatusEACCESNotLocallyAvailable(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("permission-based counterexample is ineffective for root")
+	}
+	if goruntime.GOOS == "windows" {
+		t.Skip("chmod-based EACCES setup is POSIX-only; windows traversal is not blocked by mode bits")
 	}
 	base := t.TempDir()
 	local := filepath.Join(base, "local")

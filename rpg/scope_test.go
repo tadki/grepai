@@ -27,7 +27,16 @@ func scopeTestEnv(t *testing.T, homeDir string) {
 	if err := os.Setenv("HOME", homeDir); err != nil {
 		t.Fatalf("failed to set HOME: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Setenv("HOME", oldHome) })
+	// os.UserHomeDir reads USERPROFILE on windows; without this every
+	// sandboxed test would share the runner's real workspace.yaml.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	if err := os.Setenv("USERPROFILE", homeDir); err != nil {
+		t.Fatalf("failed to set USERPROFILE: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Setenv("HOME", oldHome)
+		_ = os.Setenv("USERPROFILE", oldUserProfile)
+	})
 }
 
 func withTestWorkingDir(t *testing.T, dir string) {

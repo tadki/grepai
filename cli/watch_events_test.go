@@ -101,7 +101,15 @@ func TestHandleFileEventModifyAndDelete(t *testing.T) {
 // TestWorkspacePIDAndReadyFiles pins the daemon PID/ready file contract used
 // by watch --status/--stop.
 func TestWorkspacePIDAndReadyFiles(t *testing.T) {
-	logDir := t.TempDir()
+	logDir, err := os.MkdirTemp("", "grepai-ws-pid")
+	if err != nil {
+		t.Fatalf("mkdir log dir: %v", err)
+	}
+	t.Cleanup(func() {
+		// daemon PID files keep their lock handle open until process exit;
+		// windows cannot unlink an open file, so removal here is best-effort.
+		_ = os.RemoveAll(logDir)
+	})
 	if err := daemon.WriteWorkspacePIDFile(logDir, "wsx"); err != nil {
 		t.Fatalf("write pid: %v", err)
 	}

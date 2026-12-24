@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,9 @@ import (
 // runtime bookkeeping records project mtimes and must stay owner-readable
 // only, mirroring the config.yaml write mode.
 func TestSee1693WatchStateFileIsOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owner-only file modes are a POSIX contract; windows file modes are not enforced")
+	}
 	root := t.TempDir()
 	if err := SaveWatchState(root, time.Now()); err != nil {
 		t.Fatalf("save watch state: %v", err)

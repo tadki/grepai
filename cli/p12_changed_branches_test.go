@@ -230,8 +230,16 @@ func TestWatchForegroundBackgroundChildEnv(t *testing.T) {
 	resetWatchGlobals(t)
 	t.Setenv("GREPAI_BACKGROUND", "1")
 	proj := t.TempDir()
-	logDir := t.TempDir()
-	err := runWorkspaceWatchForeground(logDir, foregroundWorkspace("warp-drive", "", "gob", "", proj))
+	logDir, err := os.MkdirTemp("", "grepai-ws-fg")
+	if err != nil {
+		t.Fatalf("mkdir log dir: %v", err)
+	}
+	t.Cleanup(func() {
+		// daemon PID files keep their lock handle open until process exit;
+		// windows cannot unlink an open file, so removal here is best-effort.
+		_ = os.RemoveAll(logDir)
+	})
+	err = runWorkspaceWatchForeground(logDir, foregroundWorkspace("warp-drive", "", "gob", "", proj))
 	if err == nil || !strings.Contains(err.Error(), "failed to initialize embedder") {
 		t.Fatalf("background child err=%v", err)
 	}
