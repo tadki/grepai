@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -38,6 +40,36 @@ type wtIndexRunner struct {
 	scopeBusyMu   sync.Mutex
 	scopeBusy     map[string]bool
 	catchupQueued map[string]bool
+
+	// Bounded regular pass knobs (§SEE-1808 H2 §SPEC-018): a regular worker
+	// slot only indexes up to regularPassMaxFiles files / regularPassMaxDuration
+	// of wall time and hands the rest to the catch-up executor. Zero falls
+	// back to the defaults (tests set small values for determinism).
+	regularPassMaxFiles    int
+	regularPassMaxDuration time.Duration
+}
+
+// errScopeTaskBusy is returned by recycle when an index task currently holds
+// the scope: the recycle is deferred to a later round (§SPEC-020).
+var errScopeTaskBusy = errors.New("scope index task in flight; recycle deferred")
+
+const (
+	// wtDefaultRegularPassFiles / wtDefaultRegularPassDuration bound the work
+	// a regular reconcile slot may do before handing the backlog to catch-up.
+	wtDefaultRegularPassFiles    = 8
+	wtDefaultRegularPassDuration = 20 * time.Second
+)
+
+func (r *wtIndexRunner) regularPassBudget() (int, time.Duration) {
+	maxFiles := r.regularPassMaxFiles
+	if maxFiles <= 0 {
+		maxFiles = wtDefaultRegularPassFiles
+	}
+	maxDuration := r.regularPassMaxDuration
+	if maxDuration <= 0 {
+		maxDuration = wtDefaultRegularPassDuration
+	}
+	return maxFiles, maxDuration
 }
 
 // registryAccessor lazily opens one shared registry connection so the
@@ -129,12 +161,20 @@ func (r *wtIndexRunner) idleSweep(ctx context.Context) error {
 		return fmt.Errorf("failed to list idle worktrees: %w", err)
 	}
 	for _, id := range ids {
+		// Recycle is mutually exclusive with any index task on the scope
+		// (§SPEC-020): a running task defers this scope to the next sweep.
+		if !r.tryAcquireScope(id) {
+			log.Printf("watch-worktrees: idle recycle for %s deferred, index task in flight", id)
+			continue
+		}
 		inner, err := r.openWorktreeStore(ctx, id)
 		if err != nil {
+			r.releaseScope(id)
 			return err
 		}
 		err = inner.RecycleIdleProject(ctx, id, expiry, now)
 		_ = inner.Close()
+		r.releaseScope(id)
 		if err != nil {
 			return fmt.Errorf("failed to recycle idle worktree %s: %w", id, err)
 		}
@@ -244,6 +284,7 @@ func (r *wtIndexRunner) runCatchup(rootSlash string) {
 		}
 		r.scopeBusyMu.Lock()
 		delete(r.scopeBusy, rootSlash)
+		delete(r.catchupQueued, rootSlash) // re-enqueue is possible once the task ends (§SPEC-021)
 		r.scopeBusyMu.Unlock()
 		if r.catchupDone != nil {
 			select {
@@ -262,10 +303,13 @@ func (r *wtIndexRunner) runCatchup(rootSlash string) {
 	r.catchUpWorktreeIndex(ctx, rootSlash)
 }
 
-// catchUpWorktreeIndex runs the existing hash-reconciliation IndexAll for a
-// scope whose seed made it queryable early: new/changed files are embedded,
-// deleted files removed, and the ready marker is rewritten on a clean round
-// (never deleted before it — the seeded index stays queryable throughout).
+// catchUpWorktreeIndex converges a scope whose seed made it queryable
+// early: the rescanning per-file pass keeps new edits ahead of the backlog,
+// never deletes the ready marker before it, never touches last_used_at, and
+// stops writing the moment the scope vanishes or is recycled — a vanished
+// row, a recycled state or a missing directory aborts the pass without
+// writing chunks, documents, the ready marker or a registry state
+// (§SEE-1808 H2 §SPEC-018/§SPEC-020).
 func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash string) {
 	inner, err := r.openWorktreeStore(ctx, rootSlash)
 	if err != nil {
@@ -274,12 +318,19 @@ func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash stri
 	}
 	defer func() { _ = inner.Close() }()
 
-	// A scope recycled while its catch-up sat in the queue must not be
-	// resurrected.
-	if state, err := inner.Registry().State(ctx, rootSlash); err != nil {
+	registry := inner.Registry()
+	state, err := registry.State(ctx, rootSlash)
+	if err != nil {
 		log.Printf("watch-worktrees: catch-up %s failed to read registry state: %v", rootSlash, err)
 		return
-	} else if state == store.WorktreeStateRecycled {
+	}
+	switch state {
+	case "":
+		// The registry row is gone (directory-confirmed recycle): the scope
+		// no longer exists — never resurrect it.
+		log.Printf("watch-worktrees: catch-up %s skipped, scope is gone", rootSlash)
+		return
+	case store.WorktreeStateRecycled:
 		log.Printf("watch-worktrees: catch-up %s skipped, scope is recycled", rootSlash)
 		return
 	}
@@ -297,19 +348,45 @@ func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash stri
 		return
 	}
 
+	rootPath := filepath.FromSlash(rootSlash)
+	guard := func() bool {
+		current, err := registry.State(ctx, rootSlash)
+		if err != nil || current == "" || current == store.WorktreeStateRecycled {
+			return false
+		}
+		if _, err := os.Stat(rootPath); err != nil {
+			return false
+		}
+		return true
+	}
+	if !guard() {
+		log.Printf("watch-worktrees: catch-up %s aborted, scope vanished before start", rootSlash)
+		return
+	}
+
 	wtStore := newWorktreePrefixStore(inner, rootSlash, "workspace:"+r.ws.Name)
-	ready, err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner)
+	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{rescan: true, guard: guard})
 	if err != nil {
 		log.Printf("watch-worktrees: catch-up %s failed (seeded index kept): %v", rootSlash, err)
 		return
 	}
-	if ready {
-		if err := inner.Registry().SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
-			log.Printf("watch-worktrees: catch-up %s failed to refresh ready state: %v", rootSlash, err)
-			return
-		}
+	if res.aborted {
+		log.Printf("watch-worktrees: catch-up %s aborted, scope vanished or was recycled; no state written", rootSlash)
+		return
 	}
-	log.Printf("watch-worktrees: catch-up converged %s (ready: %v)", rootSlash, ready)
+	if !res.ready {
+		log.Printf("watch-worktrees: catch-up %s finished without ready marker (embed errors or backlog), seeded index kept", rootSlash)
+		return
+	}
+	if !guard() {
+		log.Printf("watch-worktrees: catch-up %s finished but scope vanished; ready state not written", rootSlash)
+		return
+	}
+	if err := registry.SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed to refresh ready state: %v", rootSlash, err)
+		return
+	}
+	log.Printf("watch-worktrees: catch-up converged %s (ready: true)", rootSlash)
 }
 
 func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
@@ -358,6 +435,12 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	case stateErr != nil:
 		return fmt.Errorf("failed to read registry state for %s: %w", rootSlash, stateErr)
 	case state == "":
+		// A vanished directory with no registry row is a recycled scope that
+		// must stay gone (§SEE-1808 H2 §SPEC-020): do not register it again.
+		if _, statErr := os.Stat(filepath.FromSlash(rootSlash)); statErr != nil {
+			log.Printf("watch-worktrees: %s is gone, skipping reconcile", rootSlash)
+			return nil
+		}
 		if err := registry.EnsureEntry(ctx, rootSlash, now); err != nil {
 			return fmt.Errorf("failed to register worktree %s: %w", rootSlash, err)
 		}
@@ -419,20 +502,58 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		log.Printf("watch-worktrees: no baseline project matches %s origin, skipping seed", rootSlash)
 	}
 
-	ready, err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner)
+	// Regular reconcile slots do bounded work only (§SEE-1808 H2 §SPEC-018):
+	// the per-file pass indexes at most a bounded number of files / wall
+	// time (newest edits first) and hands any remaining backlog to the
+	// dedicated catch-up executor, so a long diff can never occupy a regular
+	// worker slot for minutes.
+	maxFiles, maxDuration := r.regularPassBudget()
+	rootPath := filepath.FromSlash(rootSlash)
+	guard := func() bool {
+		current, err := registry.State(ctx, rootSlash)
+		if err != nil || current == "" || current == store.WorktreeStateRecycled {
+			return false
+		}
+		if _, err := os.Stat(rootPath); err != nil {
+			return false
+		}
+		return true
+	}
+	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{
+		maxFiles:    maxFiles,
+		maxDuration: maxDuration,
+		guard:       guard,
+	})
 	if err != nil {
 		return err
 	}
-	if ready {
+	if res.aborted {
+		log.Printf("watch-worktrees: reconcile %s aborted, scope vanished or was recycled", rootSlash)
+		return nil
+	}
+	if res.remaining > 0 {
+		log.Printf("watch-worktrees: reconcile %s handed %d file(s) to catch-up", rootSlash, res.remaining)
+		released = true
+		r.releaseScope(rootSlash)
+		r.enqueueCatchup(rootSlash)
+		return nil
+	}
+	if res.ready {
 		if err := registry.SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
 			return fmt.Errorf("failed to mark worktree %s ready: %w", rootSlash, err)
 		}
 	}
-	log.Printf("watch-worktrees: reconciled %s (ready: %v)", rootSlash, ready)
+	log.Printf("watch-worktrees: reconciled %s (ready: %v)", rootSlash, res.ready)
 	return nil
 }
 
 func (r *wtIndexRunner) recycle(ctx context.Context, rootSlash string) error {
+	// Recycle is mutually exclusive with any index task on the scope
+	// (§SPEC-020): a running task defers the recycle to a later round.
+	if !r.tryAcquireScope(rootSlash) {
+		return errScopeTaskBusy
+	}
+	defer r.releaseScope(rootSlash)
 	inner, err := r.openWorktreeStore(ctx, rootSlash)
 	if err != nil {
 		return err
