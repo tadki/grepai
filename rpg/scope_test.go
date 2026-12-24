@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -320,13 +319,13 @@ func TestLoadRPGForScope_auto_should_degrade_to_local_gob_when_postgres_unreacha
 	scopeTestEnv(t, home)
 	base := t.TempDir()
 	root := seedRPGProject(t, base, "proj", "epsilon")
-	if runtime.GOOS == "windows" {
-		// t.TempDir hands out 8.3 short names while cwd resolution reports
-		// the long path; workspace ownership matching must see the same
-		// form or the silent local fallback (no degradation warning) runs.
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			root = resolved
-		}
+	// Resolve the project root to its real path before registering it: the
+	// auto-scope loader matches ownership against the cwd, which reports the
+	// resolved form everywhere (windows 8.3 short names, macOS /var →
+	// /private/var symlink); with mismatched forms ownership fails and the
+	// silent local fallback runs without the degradation warning.
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
 	}
 	writeWorkspaceConfig(t, config.Workspace{
 		Name: "ws-pg",
