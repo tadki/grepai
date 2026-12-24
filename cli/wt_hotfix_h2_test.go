@@ -127,6 +127,9 @@ func TestWTSFreshEditIndexedBeforeBacklog(t *testing.T) {
 		wtWriteFile(t, filepath.Join(fx.root, name), body)
 		wtSetMtime(t, filepath.Join(fx.root, name), at)
 	}
+	// A zero-chunk file in the tree: it must neither loop the catch-up
+	// (§SPEC-024) nor reach the embedder.
+	wtWriteFile(t, filepath.Join(fx.root, "empty.py"), "")
 	writeGo("old1.go", "package main\n\nfunc Old1Backlog() int { return 1 }\n", base.Add(-300*time.Second))
 	writeGo("old2.go", "package main\n\nfunc Old2Backlog() int { return 2 }\n", base.Add(-200*time.Second))
 	writeGo("old3.go", "package main\n\nfunc Old3Backlog() int { return 3 }\n", base.Add(-100*time.Second))
@@ -189,21 +192,22 @@ func TestWTSFreshEditIndexedBeforeBacklog(t *testing.T) {
 	}
 }
 
-// TestWTSRegularPassBoundedAndHandsOffBacklog covers §SPEC-018's bounded
-// regular slot: with a two-file budget the regular pass indexes exactly the
-// two newest backlog files and hands the rest to the catch-up executor,
-// which then converges the remainder.
+// TestWTSRegularPassBoundedAndHandsOffBacklog covers §SPEC-026 (superseding
+// the earlier §SPEC-018 assertion object): the regular slot inline-indexes
+// ONLY fresh edits. With only old backlog present it inlines zero files and
+// hands everything to the catch-up; with many fresh edits it stays within
+// the file budget and hands the rest off.
 func TestWTSRegularPassBoundedAndHandsOffBacklog(t *testing.T) {
 	dsn := wtTestDSN(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
 	stub := newWTTokenEmbedStub(t)
 	fx := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
 	ns := fx.ws.Embedder.CacheNamespace()
 
-	// Make the seeded worktree identical to the baseline so the seed
-	// catch-up has zero work.
+	// Seeded worktree identical to the baseline: the seed catch-up has zero
+	// work and establishes the scope's freshness watermark.
 	wtWriteFile(t, filepath.Join(fx.root, "b.go"), wtFastContentBOld)
 	base := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
 	wtSetMtime(t, filepath.Join(fx.root, "b.go"), base)
@@ -225,38 +229,72 @@ func TestWTSRegularPassBoundedAndHandsOffBacklog(t *testing.T) {
 		_ = st.DeleteProjectData(cctx, fx.rootSlash)
 	})
 
-	// Four backlog files; backlog4 is the newest.
-	for i := 1; i <= 4; i++ {
+	// Scenario 1: only OLD backlog exists (mtimes well before the watermark).
+	for i := 1; i <= 3; i++ {
 		name := "backlog" + string(rune('0'+i)) + ".go"
 		body := "package main\n\nfunc Backlog" + string(rune('0'+i)) + "Body() int { return " + string(rune('0'+i)) + " }\n"
 		wtWriteFile(t, filepath.Join(fx.root, name), body)
 		wtSetMtime(t, filepath.Join(fx.root, name), base.Add(time.Duration(i)*time.Second))
 	}
-
 	runner.regularPassMaxFiles = 2
 	runner.regularPassMaxDuration = 60 * time.Second
-	stub.release <- struct{}{} // budget for the two bounded-pass files
-	stub.release <- struct{}{}
 
 	if err := runner.reconcile(ctx, fx.rootSlash); err != nil {
-		t.Fatalf("bounded reconcile: %v", err)
+		t.Fatalf("backlog-only reconcile: %v", err)
+	}
+	// The regular slot indexed nothing: all backlog went to the catch-up
+	// (blocked at its first embed, nothing written yet).
+	for i := 1; i <= 3; i++ {
+		name := "backlog" + string(rune('0'+i)) + ".go"
+		if wtHasDoc(t, ctx, st, fx.rootSlash+"/"+name) {
+			t.Fatalf("the regular slot must not inline old backlog (%s) — that is the catch-up's job", name)
+		}
+	}
+	// Free the catch-up: it converges the backlog.
+	stub.release <- struct{}{}
+	stub.release <- struct{}{}
+	stub.release <- struct{}{}
+	wtWaitCatchup(t, runner)
+	for i := 1; i <= 3; i++ {
+		name := "backlog" + string(rune('0'+i)) + ".go"
+		if !wtHasDoc(t, ctx, st, fx.rootSlash+"/"+name) {
+			t.Fatalf("%s must be converged by the catch-up", name)
+		}
 	}
 
-	// Exactly the two newest backlog files were indexed by the regular slot;
-	// the catch-up is blocked at its first embed and has written nothing.
-	if !wtHasDoc(t, ctx, st, fx.rootSlash+"/backlog4.go") || !wtHasDoc(t, ctx, st, fx.rootSlash+"/backlog3.go") {
-		t.Fatal("the bounded regular pass must index the two newest backlog files")
+	// Scenario 2: many FRESH edits (mtimes now): the regular slot indexes at
+	// most the two-file budget and hands the rest to the catch-up.
+	now := time.Now()
+	for i := 1; i <= 4; i++ {
+		name := "fresh" + string(rune('0'+i)) + ".go"
+		body := "package main\n\nfunc Fresh" + string(rune('0'+i)) + "Body() int { return " + string(rune('0'+i)) + " }\n"
+		wtWriteFile(t, filepath.Join(fx.root, name), body)
+		wtSetMtime(t, filepath.Join(fx.root, name), now.Add(time.Duration(i)*time.Second))
 	}
-	if wtHasDoc(t, ctx, st, fx.rootSlash+"/backlog2.go") || wtHasDoc(t, ctx, st, fx.rootSlash+"/backlog1.go") {
-		t.Fatal("files past the bounded budget must be handed to the catch-up, not indexed by the regular slot")
+	stub.release <- struct{}{} // budget for the two inline fresh files
+	stub.release <- struct{}{}
+	if err := runner.reconcile(ctx, fx.rootSlash); err != nil {
+		t.Fatalf("fresh-edits reconcile: %v", err)
 	}
-
-	// Free the catch-up: it converges the remaining two.
+	indexedInline := 0
+	for i := 1; i <= 4; i++ {
+		name := "fresh" + string(rune('0'+i)) + ".go"
+		if wtHasDoc(t, ctx, st, fx.rootSlash+"/"+name) {
+			indexedInline++
+		}
+	}
+	if indexedInline != 2 {
+		t.Fatalf("the regular slot must inline exactly its two-file budget of fresh edits, indexed %d", indexedInline)
+	}
+	if !wtHasDoc(t, ctx, st, fx.rootSlash+"/fresh4.go") || !wtHasDoc(t, ctx, st, fx.rootSlash+"/fresh3.go") {
+		t.Fatal("the inline budget must go to the newest fresh edits")
+	}
+	// The catch-up converges the remaining fresh edits.
 	stub.release <- struct{}{}
 	stub.release <- struct{}{}
 	wtWaitCatchup(t, runner)
 	for i := 1; i <= 4; i++ {
-		name := "backlog" + string(rune('0'+i)) + ".go"
+		name := "fresh" + string(rune('0'+i)) + ".go"
 		if !wtHasDoc(t, ctx, st, fx.rootSlash+"/"+name) {
 			t.Fatalf("%s must be converged by the catch-up", name)
 		}

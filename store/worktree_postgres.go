@@ -124,6 +124,39 @@ func ensureWorktreeRegistryTable(ctx context.Context, pool *pgxpool.Pool) error 
 	return nil
 }
 
+// DocumentSummary is the per-document metadata the reconcile engine needs to
+// decide freshness without a point query per file (§SEE-1808 H2-R1
+// §SPEC-025): the stored content hash and the chunk count.
+type DocumentSummary struct {
+	Hash       string
+	ChunkCount int
+}
+
+// ListDocumentSummaries returns every document of this scope in one query.
+// The reconcile pass loads it once so its per-file decisions cost no point
+// queries as the tree grows.
+func (s *WorktreePostgresStore) ListDocumentSummaries(ctx context.Context) (map[string]DocumentSummary, error) {
+	rows, err := s.pool.Query(ctx,
+		fmt.Sprintf(`SELECT path, hash, COALESCE(array_length(chunk_ids, 1), 0) FROM %s WHERE project_id = $1`, WorktreeDocumentsTable),
+		s.projectID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list document summaries: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]DocumentSummary)
+	for rows.Next() {
+		var path string
+		var summary DocumentSummary
+		if err := rows.Scan(&path, &summary.Hash, &summary.ChunkCount); err != nil {
+			return nil, fmt.Errorf("failed to scan document summary: %w", err)
+		}
+		out[path] = summary
+	}
+	return out, rows.Err()
+}
+
 // Registry returns a registry accessor sharing this store's connection pool.
 func (s *WorktreePostgresStore) Registry() *WorktreeRegistry {
 	return &WorktreeRegistry{pool: s.pool}

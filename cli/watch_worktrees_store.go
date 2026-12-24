@@ -119,21 +119,48 @@ func (w *worktreePrefixStore) GetAllChunks(ctx context.Context) ([]store.Chunk, 
 	return w.inner.GetAllChunks(ctx)
 }
 
-// LookupByContentHash implements store.EmbeddingCache so the per-file
-// IndexFile driver reuses cached embeddings (baseline scope plus this
-// worktree's own scope) exactly like the batch IndexAll path does.
-func (w *worktreePrefixStore) LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error) {
-	if contentHash == "" {
-		return nil, false, nil
+// ListDocumentSummaries implements the reconcile engine's batch-summary
+// capability: the inner store answers in one query, and the wrapper strips
+// this worktree's prefix (and the bookkeeping markers) so the pass sees the
+// same relative paths the scanner enumerates.
+func (w *worktreePrefixStore) ListDocumentSummaries(ctx context.Context) (map[string]store.DocumentSummary, error) {
+	if lister, ok := w.inner.(worktreeDocSummaries); ok {
+		all, err := lister.ListDocumentSummaries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		prefix := w.rootSlash + "/"
+		out := make(map[string]store.DocumentSummary, len(all))
+		for path, summary := range all {
+			if !strings.HasPrefix(path, prefix) {
+				continue
+			}
+			rel := strings.TrimPrefix(path, prefix)
+			if rel == wtReadyMarkerRel || rel == wtSeededMarkerRel {
+				continue
+			}
+			out[filepath.FromSlash(rel)] = summary
+		}
+		return out, nil
 	}
-	batch, err := w.LookupByContentHashes(ctx, []string{contentHash})
+	// Fallback for inner stores without the batch capability (test fakes):
+	// this wrapper's ListDocuments already yields the relative, marker-free
+	// file set.
+	paths, err := w.ListDocuments(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if vec, ok := batch[contentHash]; ok {
-		return vec, true, nil
+	out := make(map[string]store.DocumentSummary, len(paths))
+	for _, rel := range paths {
+		doc, err := w.GetDocument(ctx, rel)
+		if err != nil {
+			return nil, err
+		}
+		if doc != nil {
+			out[rel] = store.DocumentSummary{Hash: doc.Hash, ChunkCount: len(doc.ChunkIDs)}
+		}
 	}
-	return nil, false, nil
+	return out, nil
 }
 
 // LookupByContentHashes implements store.BatchEmbeddingCache. The lookup
@@ -205,7 +232,7 @@ func newEmbedErrorCounter(emb embedder.Embedder) wtErrorCountingEmbedder {
 }
 
 // wtPassOptions bounds and shapes one reconciliation pass (§SEE-1808 H2
-// §SPEC-018/§SPEC-019). Zero values mean unbounded.
+// §SPEC-018/§SPEC-019/§SPEC-026). Zero values mean unbounded.
 type wtPassOptions struct {
 	// maxFiles caps the number of files indexed (IndexFile calls).
 	maxFiles int
@@ -219,6 +246,11 @@ type wtPassOptions struct {
 	// marker; returning false aborts the pass without any further writes
 	// (§SPEC-020: a vanished/recycled scope is never resurrected).
 	guard func() bool
+	// freshSince, when non-zero, makes a bounded (non-rescan) pass inline
+	// only candidates at or after this wall-clock watermark — older ones are
+	// backlog and are left to the catch-up executor (§SPEC-026). Rescan mode
+	// ignores it.
+	freshSince time.Time
 }
 
 // wtPassResult reports one pass (§SPEC-023 observability + hand-off).
@@ -238,27 +270,69 @@ type wtPassCandidate struct {
 	mtime int64
 }
 
-// wtScanWork diffs the tree against the stored documents the same way the
-// upstream decideFileScan does with a zero watermark: a file is skipped only
-// when its hash matches the stored document AND that document has chunks
-// (empty-chunk documents are re-indexed, matching upstream); files present on
-// disk but not stored are added; stored documents whose files vanished are
-// deletion candidates.
-func wtScanWork(ctx context.Context, wtStore store.VectorStore, scanner *indexer.Scanner) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
+// worktreeDocSummaries is the optional capability a store provides to hand
+// the whole scope's document summaries over in one query (the Postgres
+// worktree store implements it; test fakes fall back to per-document reads).
+type worktreeDocSummaries interface {
+	ListDocumentSummaries(ctx context.Context) (map[string]store.DocumentSummary, error)
+}
+
+// wtLoadDocumentSummaries loads every document's hash + chunk count once per
+// pass (§SEE-1808 H2-R1 §SPEC-025): on a converged scope the pass then costs
+// no per-file point queries at all.
+func wtLoadDocumentSummaries(ctx context.Context, wtStore store.VectorStore) (map[string]store.DocumentSummary, error) {
+	if lister, ok := wtStore.(worktreeDocSummaries); ok {
+		summaries, err := lister.ListDocumentSummaries(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load document summaries: %w", err)
+		}
+		return summaries, nil
+	}
+	// Fallback for stores without the batch capability (test fakes).
+	paths, err := wtStore.ListDocuments(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list documents: %w", err)
+	}
+	out := make(map[string]store.DocumentSummary, len(paths))
+	for _, path := range paths {
+		doc, err := wtStore.GetDocument(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get document %s: %w", path, err)
+		}
+		if doc != nil {
+			out[path] = store.DocumentSummary{Hash: doc.Hash, ChunkCount: len(doc.ChunkIDs)}
+		}
+	}
+	return out, nil
+}
+
+// wtScanEntry caches one file's scan decision so a rescan between files costs
+// only a stat for files that did not change since they were last looked at
+// (§SPEC-025). needs=false entries (unchanged files and files already
+// processed this pass) are never re-read unless the size/mtime changes, which
+// is also what terminates the loop on zero-chunk files (§SPEC-024): such a
+// file is decided once and cached as done for the rest of the pass.
+type wtScanEntry struct {
+	size  int64
+	mtime int64
+	needs bool
+	file  indexer.FileInfo // valid only when needs
+}
+
+// wtScanTree diffs the tree against the cached summaries/deletions. It is the
+// pass's only scan primitive: metadata walk + (for new/changed files only)
+// ScanFile hashing, decisions made in memory from the summaries.
+func wtScanTree(ctx context.Context, wtStore store.VectorStore, scanner *indexer.Scanner, summaries map[string]store.DocumentSummary, cache map[string]wtScanEntry) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
 	metas, _, err := scanner.ScanMetadata()
 	if err != nil {
 		return nil, nil, 0, 0, fmt.Errorf("failed to scan worktree: %w", err)
 	}
 	scanned = len(metas)
-	existing, err := wtStore.ListDocuments(ctx)
-	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("failed to list documents: %w", err)
-	}
 	present := make(map[string]bool, len(metas))
 	for _, meta := range metas {
 		present[meta.Path] = true
 	}
-	for _, path := range existing {
+	for path := range summaries {
 		if !present[path] {
 			deletions = append(deletions, path)
 		}
@@ -266,25 +340,36 @@ func wtScanWork(ctx context.Context, wtStore store.VectorStore, scanner *indexer
 	sort.Strings(deletions)
 
 	for _, meta := range metas {
-		doc, err := wtStore.GetDocument(ctx, meta.Path)
-		if err != nil {
-			return nil, nil, 0, 0, fmt.Errorf("failed to get document %s: %w", meta.Path, err)
+		if entry, ok := cache[meta.Path]; ok && entry.size == meta.Size && entry.mtime == meta.ModTime {
+			// Unchanged since it was decided (or processed) in this pass.
+			if entry.needs {
+				candidates = append(candidates, wtPassCandidate{file: entry.file, mtime: entry.mtime})
+			} else {
+				skipped++
+			}
+			continue
 		}
-		file, err := scanner.ScanFile(meta.Path)
-		if err != nil {
-			log.Printf("Failed to scan %s: %v", meta.Path, err)
+		file, scanErr := scanner.ScanFile(meta.Path)
+		if scanErr != nil {
+			log.Printf("Failed to scan %s: %v", meta.Path, scanErr)
+			cache[meta.Path] = wtScanEntry{size: meta.Size, mtime: meta.ModTime}
 			skipped++
 			continue
 		}
 		if file == nil {
+			cache[meta.Path] = wtScanEntry{size: meta.Size, mtime: meta.ModTime}
 			skipped++
 			continue
 		}
-		if doc != nil && doc.Hash == file.Hash && len(doc.ChunkIDs) > 0 {
+		summary, hasDoc := summaries[meta.Path]
+		needs := !(hasDoc && summary.Hash == file.Hash && summary.ChunkCount > 0)
+		entry := wtScanEntry{size: meta.Size, mtime: meta.ModTime, needs: needs, file: *file}
+		cache[meta.Path] = entry
+		if !needs {
 			skipped++
 			continue
 		}
-		candidates = append(candidates, wtPassCandidate{file: *file, mtime: file.ModTime})
+		candidates = append(candidates, wtPassCandidate{file: entry.file, mtime: entry.mtime})
 	}
 	// Newest edit first; path breaks ties deterministically.
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -302,12 +387,15 @@ func wtScanWork(ctx context.Context, wtStore store.VectorStore, scanner *indexer
 // IndexAllWithBatchProgress, so the pass can bound its work, order by
 // freshness, re-scan between files, and abort when the scope disappears.
 // Its final documents/chunks match a direct upstream IndexAll run item by
-// item (§SPEC-019): the skip rule, the empty-chunk re-index, the deletion
-// sweep and the per-file save shape all mirror upstream.
+// item (§SPEC-019).
 func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath string, emb embedder.Embedder, chunker *indexer.Chunker, scanner *indexer.Scanner, opts wtPassOptions) (wtPassResult, error) {
 	start := time.Now()
 	var res wtPassResult
-	rescanFailed := map[string]bool{}
+	summaries, err := wtLoadDocumentSummaries(ctx, wtStore)
+	if err != nil {
+		return res, err
+	}
+	cache := make(map[string]wtScanEntry)
 	counting := newEmbedErrorCounter(emb)
 	idx := indexer.NewIndexer(rootPath, wtStore, counting, chunker, scanner, time.Time{})
 	allowed := func() bool { return opts.guard == nil || opts.guard() }
@@ -326,9 +414,9 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			res.aborted = true
 			break
 		}
-		candidates, deletions, scanned, skipped, err := wtScanWork(ctx, wtStore, scanner)
-		if err != nil {
-			return res, err
+		candidates, deletions, scanned, skipped, scanErr := wtScanTree(ctx, wtStore, scanner, summaries, cache)
+		if scanErr != nil {
+			return res, scanErr
 		}
 		res.scanned = scanned
 		res.skipped = skipped
@@ -344,6 +432,8 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 				log.Printf("Failed to remove %s: %v", path, err)
 				continue
 			}
+			delete(summaries, path)
+			delete(cache, path)
 			res.deleted++
 		}
 		if res.aborted {
@@ -357,51 +447,61 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 		if opts.rescan {
 			// One file per scan: the next scan re-orders by mtime, so a file
 			// created or modified during the pass jumps ahead of the rest of
-			// the backlog (§SPEC-018). A file that fails once is set aside
-			// for the rest of this pass so it cannot spin the loop (the next
-			// pass retries it).
-			target := -1
-			for i, c := range candidates {
-				if !rescanFailed[c.file.Path] {
-					target = i
-					break
-				}
-			}
-			if target < 0 {
-				res.remaining = len(candidates)
-				break
-			}
+			// the backlog (§SPEC-018). The cache marks a processed file done
+			// for this pass, so zero-chunk files (which IndexFile answers with
+			// 0 chunks and no document) cannot loop forever (§SPEC-024).
 			if !allowed() {
 				res.aborted = true
 				res.remaining = len(candidates)
 				break
 			}
-			if _, err := idx.IndexFile(ctx, candidates[target].file); err != nil {
-				log.Printf("Failed to index %s: %v", candidates[target].file.Path, err)
-				rescanFailed[candidates[target].file.Path] = true
+			target := candidates[0]
+			n, indexErr := idx.IndexFile(ctx, target.file)
+			entry := cache[target.file.Path]
+			entry.needs = false // processed for this pass regardless of outcome
+			cache[target.file.Path] = entry
+			if indexErr != nil {
+				log.Printf("Failed to index %s: %v", target.file.Path, indexErr)
 				continue
+			}
+			if n > 0 {
+				summaries[target.file.Path] = store.DocumentSummary{Hash: target.file.Hash, ChunkCount: n}
 			}
 			res.indexed++
 			continue
 		}
 
-		// Bounded regular pass: one scan, newest first, stop at the budget
-		// and hand the remainder to the catch-up executor.
-		for i, c := range candidates {
+		// Bounded regular pass: one scan, newest first, fresh edits only.
+		// Candidates older than the freshness watermark are backlog and stay
+		// handed off — a regular slot must not spend its budget re-indexing
+		// old drift (§SPEC-026).
+		for _, c := range candidates {
 			if !allowed() {
 				res.aborted = true
-				res.remaining = len(candidates) - i
 				break
+			}
+			if !opts.freshSince.IsZero() && c.mtime < opts.freshSince.Unix() {
+				continue // backlog: the catch-up owns it
 			}
 			if overBudget() {
-				res.remaining = len(candidates) - i
 				break
 			}
-			if _, err := idx.IndexFile(ctx, c.file); err != nil {
-				log.Printf("Failed to index %s: %v", c.file.Path, err)
+			n, indexErr := idx.IndexFile(ctx, c.file)
+			entry := cache[c.file.Path]
+			entry.needs = false
+			cache[c.file.Path] = entry
+			if indexErr != nil {
+				log.Printf("Failed to index %s: %v", c.file.Path, indexErr)
 				continue
 			}
+			if n > 0 {
+				summaries[c.file.Path] = store.DocumentSummary{Hash: c.file.Hash, ChunkCount: n}
+			}
 			res.indexed++
+		}
+		res.remaining = len(candidates) - res.indexed
+		if res.remaining < 0 {
+			res.remaining = 0
 		}
 		break
 	}
