@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/store"
 )
@@ -224,7 +226,16 @@ func TestWTSFTSDigestAvoidsChunkHeapScan(t *testing.T) {
 	}
 
 	// Zero out the access counters, then run a no-delta pass: the digest must
-	// come from the registry alone.
+	// come from the registry alone. Earlier churn-heavy tests in this package
+	// (batch writes plus deletes) keep triggering autoanalyze on the shared
+	// test database, and autoanalyze performs ordinary sequential scans that
+	// pg_stat_user_tables counts as seq_scan — that noise once landed 14
+	// phantom scans inside this measurement window (baseline red at dddb54a).
+	// Disable autovacuum on the isolated table and let any in-flight analyze
+	// drain so the window measures only the product's digest path; the
+	// seq_scan == 0 assertion itself stays exactly as strict.
+	wtDisableAutovacuum(t, ctx, dsn, "grepai_worktree_chunks")
+	wtStabilizeSeqScanCounter(t, ctx, dsn, "grepai_worktree_chunks")
 	if err := wtResetPGStats(t, ctx, dsn); err != nil {
 		t.Fatalf("reset pg stats: %v", err)
 	}
@@ -253,4 +264,44 @@ func TestWTSFTSDigestAvoidsChunkHeapScan(t *testing.T) {
 	if n := wtFTSRowCount(t, dbPath, root+"/"); n != 0 {
 		t.Fatalf("the recycled scope's lexical rows must be cleaned via the version bump, got %d", n)
 	}
+}
+
+// wtDisableAutovacuum turns autovacuum off for one table of the isolated test
+// database so autoanalyze's sequential scans cannot pollute statement-counter
+// assertions.
+func wtDisableAutovacuum(t *testing.T, ctx context.Context, dsn, table string) {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect for autovacuum disable: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s SET (autovacuum_enabled = false)`, table)); err != nil {
+		t.Fatalf("disable autovacuum on %s: %v", table, err)
+	}
+}
+
+// wtStabilizeSeqScanCounter waits until a table's seq_scan counter stays flat
+// across two consecutive reads 500 ms apart, so an in-flight autoanalyze from
+// earlier tests cannot land its scans inside a zeroed measurement window.
+func wtStabilizeSeqScanCounter(t *testing.T, ctx context.Context, dsn, table string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	last, err := wtSeqScans(t, ctx, dsn, table)
+	if err != nil {
+		t.Fatalf("read seq_scan for stabilization: %v", err)
+	}
+	for time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		cur, err := wtSeqScans(t, ctx, dsn, table)
+		if err != nil {
+			t.Fatalf("read seq_scan for stabilization: %v", err)
+		}
+		if cur == last {
+			return
+		}
+		last = cur
+	}
+	// Not fatal: proceed with whatever stability was reached — the seq_scan
+	// assertion below stays strict either way.
 }

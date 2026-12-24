@@ -196,6 +196,10 @@ func TestWTSLifecyclePruneAllScoped(t *testing.T) {
 	wtOutside := outsideRoot + "/task-y/workdir/repo-y"
 	seed(wtInside, "a.go")
 	seed(wtOutside, "a.go")
+	// A sibling root sharing the scan root's string prefix without living
+	// under it: only the trailing-slash boundary may keep it out of the prune.
+	wtSibling := scanRoot + "-sibling/task-s/workdir/repo-s"
+	seed(wtSibling, "z.go")
 
 	// One baseline row (workspace rows never live in the worktree tables, but
 	// the prune must also leave the baseline chunks/documents alone).
@@ -282,6 +286,22 @@ func TestWTSLifecyclePruneAllScoped(t *testing.T) {
 	defer outsideReg.Close()
 	if state, err := outsideReg.Registry().State(ctx, wtOutside); err != nil || state == "" {
 		t.Fatalf("the out-of-root project's registry row must survive: state=%q err=%v", state, err)
+	}
+
+	siblingStats, err := counts(wtSibling)
+	if err != nil {
+		t.Fatalf("sibling stats: %v", err)
+	}
+	if siblingStats.TotalFiles != 1 || siblingStats.TotalChunks != 1 {
+		t.Fatalf("a prefix-sharing sibling outside the scan root must be untouched: %+v", siblingStats)
+	}
+	siblingReg, err := store.NewWorktreePostgresStore(ctx, dsn, wtSibling, dims, ns)
+	if err != nil {
+		t.Fatalf("sibling registry store: %v", err)
+	}
+	defer siblingReg.Close()
+	if state, err := siblingReg.Registry().State(ctx, wtSibling); err != nil || state == "" {
+		t.Fatalf("the sibling's registry row must survive the prune: state=%q err=%v", state, err)
 	}
 
 	// A second prune finds nothing left to do.
