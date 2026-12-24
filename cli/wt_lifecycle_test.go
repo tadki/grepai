@@ -34,6 +34,11 @@ type wtFakeEnv struct {
 	sweeps            int
 	sweepHook         func() // optional in-sweep behavior (test hook)
 
+	// reconciledCh is signaled once per completed reconcile dispatch, so
+	// tests can wait for async dispatches deterministically (H1: round()
+	// no longer waits for reconciles).
+	reconciledCh chan string
+
 	// appendGates optionally block a reconcile right after its dispatch is
 	// recorded, so tests can observe which roots took the dispatch slots.
 	appendGates map[string]func(rootSlash string)
@@ -55,6 +60,7 @@ func newWTFakeEnv() *wtFakeEnv {
 		withData:       map[string]bool{},
 		registryStates: map[string]string{},
 		statErr:        map[string]error{},
+		reconciledCh:   make(chan string, 256),
 		now:            time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC),
 	}
 }
@@ -119,8 +125,15 @@ func (e *wtFakeEnv) nowFn() time.Time {
 func (e *wtFakeEnv) reconcileFn(_ context.Context, rootSlash string) error {
 	e.mu.Lock()
 	e.recn = append(e.recn, rootSlash)
+	ch := e.reconciledCh
 	gate := e.appendGates[rootSlash]
 	e.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- rootSlash:
+		default:
+		}
+	}
 	if gate != nil {
 		// Deterministic dispatch observation: the gate signals the append and
 		// then blocks until the test releases it, freezing a dispatch slot.
@@ -255,6 +268,23 @@ func (s statInfoOnly) ModTime() time.Time { return time.Time{} }
 func (s statInfoOnly) IsDir() bool        { return true }
 func (s statInfoOnly) Sys() any           { return nil }
 
+// wtWaitReconciled waits for n async reconcile dispatches (channel sync, no
+// timing guesses) and returns the roots in completion order.
+func wtWaitReconciled(t *testing.T, env *wtFakeEnv, n int) []string {
+	t.Helper()
+	var got []string
+	deadline := time.After(5 * time.Second)
+	for len(got) < n {
+		select {
+		case root := <-env.reconciledCh:
+			got = append(got, root)
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d dispatches, got %v", n, got)
+		}
+	}
+	return got
+}
+
 func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 	return &wtWatcher{
 		scanRoot:          scanRoot,
@@ -285,6 +315,8 @@ func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 		},
 		tracked:   map[string]*wtTrackState{},
 		seenCount: map[string]int{},
+		inflight:  map[string]bool{},
+		sem:       make(chan struct{}, wtMaxConcurrent),
 	}
 }
 
@@ -331,6 +363,7 @@ func TestWTWorktreeDiscoveryLifecycleAndTracking(t *testing.T) {
 	// reconciliation of its own.
 	env.withData[rootB] = true
 	w.round(context.Background())
+	wtWaitReconciled(t, env, 2) // H1: dispatch is async (repo-a + repo-b)
 	if env.reconcileCount(rootA) != 1 {
 		t.Fatalf("repo-a must get its first scan after %d discovery rounds, count=%d", 2, env.reconcileCount(rootA))
 	}
@@ -361,6 +394,7 @@ func TestWTWorktreeDiscoveryLifecycleAndTracking(t *testing.T) {
 	}
 	env.now = env.now.Add(6 * time.Minute) // past the idle interval
 	w.round(context.Background())
+	wtWaitReconciled(t, env, 1) // H1: dispatch is async
 	if env.reconcileCount(rootA) != before+1 {
 		t.Fatalf("an idle tracked worktree must reconcile at the idle cadence, count=%d", env.reconcileCount(rootA))
 	}
@@ -540,6 +574,7 @@ func TestWTSLifecycleRecycledScopeRebuildsOnUse(t *testing.T) {
 
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background())
+	wtWaitReconciled(t, env, 1) // H1: dispatch is async
 
 	if !w.isTracked(rootQueried) || env.reconcileCount(rootQueried) != 1 {
 		t.Fatal("a pending (recycled-then-queried) scope must be adopted and rebuilt")

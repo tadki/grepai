@@ -33,6 +33,7 @@ func TestWTSHardenDropsPendingRowWhenStatFails(t *testing.T) {
 
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background())
+	wtWaitReconciled(t, env, 1) // H1: dispatch is async
 
 	if env.registryStates[root] != "" {
 		t.Fatalf("a pending row whose stat fails must be dropped even with an allowed origin, states=%v", env.registryStates)
@@ -71,6 +72,7 @@ func TestWTSHardenIdleSweepFiresExactlyAtWindowBoundary(t *testing.T) {
 	if got := env.sweepCount(); got != 2 {
 		t.Fatalf("61 one-second rounds must fire exactly 2 sweeps (window start + the exact 60s boundary), got %d", got)
 	}
+	wtWaitReconciled(t, env, 1) // H1: dispatch is async
 	if env.reconcileCount(root) < 1 {
 		t.Fatal("the active worktree must still reconcile during the window")
 	}

@@ -208,11 +208,17 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+
+	// Lexical routing and the syncer's lazy start run BEFORE the ready gate
+	// (§SEE-1808 H1 goal 3): a worktree query must bring worktrees_fts.sqlite
+	// up and let it sync whatever PG already holds, even while no worktree is
+	// ready yet. The gate below still blocks the search itself for unready
+	// scopes — the lexical file may pre-build and pre-fill, but no unready
+	// data is ever served.
+	sc := routeWorktreeLexical(s, ws, rootSlash, ws.EffectiveSearchConfig())
 	if err := gateWorktreeReady(ctx, st, rootSlash, prevState); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-
-	sc := routeWorktreeLexical(s, ws, rootSlash, ws.EffectiveSearchConfig())
 
 	emb, err := s.createWorkspaceEmbedder(ws)
 	if err != nil {

@@ -53,9 +53,15 @@ type wtWatcher struct {
 	touchInterval     time.Duration
 	env               wtEnv
 
+	// Non-blocking dispatch (§SEE-1808 H1 goal 1): round() never waits for a
+	// running reconcile. inflight marks scopes with a task in progress so a
+	// scope is never re-entered; sem caps the concurrent tasks and persists
+	// across rounds, so remaining due scopes are picked up by the next tick.
 	mu            sync.Mutex
 	tracked       map[string]*wtTrackState
 	seenCount     map[string]int
+	inflight      map[string]bool
+	sem           chan struct{}
 	lastIdleSweep time.Time
 	lastTouchAt   time.Time
 }
@@ -359,26 +365,41 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 	return duePriority, dueRest, ok
 }
 
-// dispatchDueLocked reconciles the due scopes under the global scan
-// concurrency cap; rounds are sequential so each worktree is reconciled by at
-// most one goroutine at a time. Priority scopes (new discoveries and pending
-// builds) take the first dispatch slots so a fresh worktree never queues
-// behind steady-state reconciliations. Caller must hold w.mu.
+// dispatchDueLocked dispatches the due scopes without waiting: each task
+// takes one of the wtMaxConcurrent persistent worker slots (acquired
+// non-blocking — when none are free, remaining due scopes stay due and are
+// picked up by the next tick) and marks its scope inflight so the same scope
+// is never re-entered. Slotted tasks released the marker on every exit path,
+// panics included, and the discovery loop keeps ticking while embeds run
+// (§SEE-1808 H1 goal 1). Caller must hold w.mu.
 func (w *wtWatcher) dispatchDueLocked(ctx context.Context, due []string) {
-	sem := make(chan struct{}, wtMaxConcurrent)
-	var wg sync.WaitGroup
 	for _, root := range due {
-		wg.Add(1)
-		sem <- struct{}{}
+		if w.inflight[root] {
+			continue
+		}
+		select {
+		case w.sem <- struct{}{}:
+		default:
+			// All worker slots are busy; the rest of the due list waits for
+			// the next tick instead of queueing behind long embeds.
+			return
+		}
+		w.inflight[root] = true
 		go func(r string) {
-			defer wg.Done()
-			defer func() { <-sem }()
+			defer func() {
+				if p := recover(); p != nil {
+					log.Printf("watch-worktrees: reconcile %s panicked: %v", r, p)
+				}
+				w.mu.Lock()
+				delete(w.inflight, r)
+				w.mu.Unlock()
+				<-w.sem
+			}()
 			if err := w.env.reconcileFunc(ctx, r); err != nil {
 				log.Printf("watch-worktrees: reconcile %s failed: %v", r, err)
 			}
 		}(root)
 	}
-	wg.Wait()
 }
 
 // rebuildTracked reconstructs the tracked set after a process restart: every

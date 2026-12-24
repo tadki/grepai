@@ -217,13 +217,14 @@ func wtNewSeedReconcileFixture(t *testing.T, ctx context.Context, dsn string) *w
 	}
 }
 
-// TestWTSSeedReconcileOnlyIndexesDelta covers §SPEC-005's end-to-end face:
-// the first reconcile seeds the worktree tables from the baseline inside
-// Postgres, then the upstream indexer skips every file whose content hash
-// matches the seeded documents — only changed and new files reach the
-// embedder, the deleted file's rows are removed by the diff-set, the copied
-// vector stays byte-identical to the baseline's, and the ready marker plus
-// registry-ready close the build.
+// TestWTSSeedReconcileOnlyIndexesDelta covers §SPEC-005's end-to-end face
+// under the H1 fast-ready semantics: the first reconcile seeds the worktree
+// tables from the baseline inside Postgres and releases the scope
+// immediately (ready marker + registry ready before any embed), the diff
+// IndexAll converges in the background catch-up slot — only changed and new
+// files reach the embedder, the deleted file's rows are removed by the
+// diff-set, the copied vector stays byte-identical to the baseline's — and a
+// steady reconcile after convergence embeds nothing.
 func TestWTSSeedReconcileOnlyIndexesDelta(t *testing.T) {
 	dsn := wtTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -240,26 +241,42 @@ func TestWTSSeedReconcileOnlyIndexesDelta(t *testing.T) {
 		t.Fatalf("first reconcile: %v", err)
 	}
 
-	// a.go's content never reached the embedder; b.go's new content and
-	// d.go's new content did.
-	embedded := strings.Join(fx.stub.texts(), "\n---\n")
-	if strings.Contains(embedded, "AlphaAmmo") {
-		t.Fatal("the unchanged file must not be re-embedded after the seed")
-	}
-	if !strings.Contains(embedded, "BetaBingoChanged") {
-		t.Fatal("the changed file must be re-embedded")
-	}
-	if !strings.Contains(embedded, "DeltaDelta") {
-		t.Fatal("the new file must be embedded")
-	}
-
+	// Fast-ready: the first reconcile released the scope before any embed —
+	// marker and registry ready exist right now.
 	wt, err := store.NewWorktreePostgresStore(ctx, dsn, fx.rootSlash, dims, ns)
 	if err != nil {
 		t.Fatalf("open worktree store: %v", err)
 	}
 	defer wt.Close()
+	if doc, err := wt.GetDocument(ctx, fx.rootSlash+"/__wt_ready__"); err != nil || doc == nil {
+		t.Fatalf("the ready marker must exist immediately after the seed reconcile: doc=%v err=%v", doc, err)
+	}
+	if state, err := wt.Registry().State(ctx, fx.rootSlash); err != nil || state != "ready" {
+		t.Fatalf("registry must be ready right after the seed reconcile: state=%q err=%v", state, err)
+	}
 
-	// Row set: a.go copied, b.go re-embedded, d.go new, c.go removed.
+	// Wait for the background catch-up to converge the delta (channel sync).
+	select {
+	case <-runner.catchupDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the background catch-up never finished")
+	}
+
+	// a.go's content never reached the embedder; b.go's new content and
+	// d.go's new content did (in the catch-up).
+	embedded := strings.Join(fx.stub.texts(), "\n---\n")
+	if strings.Contains(embedded, "AlphaAmmo") {
+		t.Fatal("the unchanged file must not be re-embedded after the seed")
+	}
+	if !strings.Contains(embedded, "BetaBingoChanged") {
+		t.Fatal("the changed file must be re-embedded in the catch-up")
+	}
+	if !strings.Contains(embedded, "DeltaDelta") {
+		t.Fatal("the new file must be embedded in the catch-up")
+	}
+
+	// Row set after convergence: a.go copied, b.go re-embedded, d.go new,
+	// c.go removed.
 	for _, rel := range []string{"a.go", "b.go", "d.go"} {
 		if doc, err := wt.GetDocument(ctx, fx.rootSlash+"/"+rel); err != nil || doc == nil {
 			t.Fatalf("worktree document %s must exist: doc=%v err=%v", rel, doc, err)
@@ -269,7 +286,7 @@ func TestWTSSeedReconcileOnlyIndexesDelta(t *testing.T) {
 		t.Fatalf("the deleted file's rows must be removed by the diff-set: doc=%v err=%v", doc, err)
 	}
 	if doc, err := wt.GetDocument(ctx, fx.rootSlash+"/__wt_ready__"); err != nil || doc == nil {
-		t.Fatalf("the ready marker must be written after a clean reconcile: doc=%v err=%v", doc, err)
+		t.Fatalf("the ready marker must survive the catch-up: doc=%v err=%v", doc, err)
 	}
 
 	// The a.go vector is the seeded baseline vector, not the stub's output.
@@ -287,7 +304,7 @@ func TestWTSSeedReconcileOnlyIndexesDelta(t *testing.T) {
 		t.Fatalf("registry state: %v", err)
 	}
 	if state != "ready" {
-		t.Fatalf("registry state after clean reconcile = %q, want ready", state)
+		t.Fatalf("registry state after catch-up = %q, want ready", state)
 	}
 
 	chunksAfter1, docsAfter1 := wtBaselineTableCounts(t, ctx, dsn)
