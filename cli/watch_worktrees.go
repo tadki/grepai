@@ -23,14 +23,31 @@ const (
 	wtReadyMarkerRel  = "__wt_ready__"
 	wtReadyMarkerHash = "worktree-ready"
 
+	// wtSeededMarkerRel marks "this worktree's tables were seeded from the
+	// baseline" so re-seeding (an idempotent but non-free INSERT..SELECT)
+	// never repeats. Like the ready marker it lives only in documents and is
+	// hidden from the indexer's diff-set.
+	wtSeededMarkerRel  = "__wt_seeded__"
+	wtSeededMarkerHash = "worktree-seeded"
+
 	wtDefaultWorkspaceName = "Seed"
 	wtDefaultScanRoot      = "/home/jerry/multica_workspaces"
 
-	wtScanInterval    = 30 * time.Second
-	wtIdleInterval    = 5 * time.Minute
-	wtConfirmInterval = 5 * time.Second
-	wtDiscoveryRounds = 2
-	wtMaxConcurrent   = 2
+	// Discovery tick (the loop ticker) is deliberately fast so a freshly
+	// created worktree is picked up within seconds; the active reconcile
+	// cadence stays an order of magnitude slower.
+	wtDiscoveryInterval = 1 * time.Second
+	wtScanInterval      = 10 * time.Second
+	wtIdleInterval      = 5 * time.Minute
+	wtConfirmInterval   = 5 * time.Second
+	wtDiscoveryRounds   = 2
+	wtMaxConcurrent     = 2
+
+	// wtIdleSweepInterval bounds how often the 24-hour fallback sweep consults
+	// the registry; wtIdleTTL is how long a scope survives with nobody using
+	// it (no query, no active task) before its data is recycled.
+	wtIdleSweepInterval = 60 * time.Second
+	wtIdleTTL           = 24 * time.Hour
 )
 
 var watchWorktreesCmd = &cobra.Command{
@@ -42,8 +59,10 @@ semantic index for each of them (project id = the worktree root path).
 Every scan-interval each tracked worktree runs a zero-watermark hash
 reconciliation; worktrees whose task ended drop to the idle cadence; a
 worktree directory that is confirmed gone twice is recycled from the shared
-store. The first completed scan of a worktree writes the __wt_ready__ marker
-that grepai_search's worktree mode requires before answering.
+store; a worktree whose last use (query or active task) is older than
+--idle-ttl is recycled even if its directory still exists. The first
+completed scan of a worktree writes the __wt_ready__ marker that
+grepai_search's worktree mode requires before answering.
 
 Single-instance by construction: the PID lock file lives in the dedicated log
 directory, separate from the baseline 'grepai watch' lock.`,
@@ -53,9 +72,11 @@ directory, separate from the baseline 'grepai watch' lock.`,
 func init() {
 	watchWorktreesCmd.Flags().String("workspace", wtDefaultWorkspaceName, "Workspace whose registered projects define the origin allow-list")
 	watchWorktreesCmd.Flags().String("scan-root", wtDefaultScanRoot, "Root directory scanned for Multica worktree workdirs")
+	watchWorktreesCmd.Flags().Duration("discovery-interval", wtDiscoveryInterval, "Tick cadence for discovering new worktree directories")
 	watchWorktreesCmd.Flags().Duration("scan-interval", wtScanInterval, "Reconciliation cadence for active worktrees")
 	watchWorktreesCmd.Flags().Duration("idle-interval", wtIdleInterval, "Reconciliation cadence for worktrees whose task has ended")
 	watchWorktreesCmd.Flags().Duration("confirm-interval", wtConfirmInterval, "Wait before re-checking a vanished worktree directory")
+	watchWorktreesCmd.Flags().Duration("idle-ttl", wtIdleTTL, "Recycle a worktree's index data after this much time without any use (query or active task), even if the directory still exists")
 	watchWorktreesCmd.Flags().Int("discovery-rounds", wtDiscoveryRounds, "Consecutive sightings required before adopting a new active worktree")
 	watchWorktreesCmd.Flags().String("log-dir", "", "Dedicated log directory for the single-instance PID lock (default: <os log dir>/watch-worktrees)")
 	watchWorktreesCmd.Flags().Bool("prune-all", false, "Delete every non-workspace index under --scan-root once, then exit")
@@ -65,9 +86,11 @@ func init() {
 func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 	workspaceName, _ := cmd.Flags().GetString("workspace")
 	scanRootFlag, _ := cmd.Flags().GetString("scan-root")
+	discoveryInterval, _ := cmd.Flags().GetDuration("discovery-interval")
 	scanInterval, _ := cmd.Flags().GetDuration("scan-interval")
 	idleInterval, _ := cmd.Flags().GetDuration("idle-interval")
 	confirmInterval, _ := cmd.Flags().GetDuration("confirm-interval")
+	idleTTL, _ := cmd.Flags().GetDuration("idle-ttl")
 	discoveryRounds, _ := cmd.Flags().GetInt("discovery-rounds")
 	logDirFlag, _ := cmd.Flags().GetString("log-dir")
 	pruneAll, _ := cmd.Flags().GetBool("prune-all")
@@ -78,9 +101,11 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 		flag  string
 		value time.Duration
 	}{
+		{"discovery-interval", discoveryInterval},
 		{"scan-interval", scanInterval},
 		{"idle-interval", idleInterval},
 		{"confirm-interval", confirmInterval},
+		{"idle-ttl", idleTTL},
 	} {
 		if guard.value <= 0 {
 			return fmt.Errorf("--%s must be a positive duration, got %s", guard.flag, guard.value)
@@ -132,14 +157,16 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	runner := &wtIndexRunner{ws: ws, origins: newWTOriginResolver(ws)}
+	runner := &wtIndexRunner{ws: ws, origins: newWTOriginResolver(ws), idleTTL: idleTTL}
 	daemonChecker := &wtDaemonChecker{}
 	w := &wtWatcher{
-		scanRoot:        scanRootFlag,
-		scanInterval:    scanInterval,
-		idleInterval:    idleInterval,
-		confirmInterval: confirmInterval,
-		discoveryRounds: discoveryRounds,
+		scanRoot:          scanRootFlag,
+		scanInterval:      scanInterval,
+		idleInterval:      idleInterval,
+		confirmInterval:   confirmInterval,
+		discoveryRounds:   discoveryRounds,
+		idleSweepInterval: wtIdleSweepInterval,
+		idleTTL:           idleTTL,
 		env: wtEnv{
 			statFunc:         func(p string) (os.FileInfo, error) { return os.Stat(p) },
 			lockHeldFunc:     worktreeTaskLockHeld,
@@ -168,9 +195,12 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 					return nil
 				}
 			},
-			nowFunc:       time.Now,
-			reconcileFunc: runner.reconcile,
-			recycleFunc:   runner.recycle,
+			nowFunc:            time.Now,
+			reconcileFunc:      runner.reconcile,
+			recycleFunc:        runner.recycle,
+			registryStatesFunc: runner.registryStates,
+			touchFunc:          runner.touch,
+			idleSweepFunc:      runner.idleSweep,
 			candidatesFunc: func() []string {
 				return discoverWorktreeRoots(scanRootFlag)
 			},
@@ -182,7 +212,7 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 	w.rebuildTracked(ctx)
 	log.Printf("watch-worktrees: tracking %d worktree(s) under %s", len(w.trackedRoots()), scanRootFlag)
 
-	ticker := time.NewTicker(scanInterval)
+	ticker := time.NewTicker(discoveryInterval)
 	defer ticker.Stop()
 	w.round(ctx)
 	for {

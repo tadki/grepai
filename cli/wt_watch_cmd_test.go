@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/yoanbernabeu/grepai/daemon"
 	"github.com/yoanbernabeu/grepai/store"
 )
@@ -142,11 +143,12 @@ func TestWTWatchWorktreesPIDLockAndRegistration(t *testing.T) {
 	}
 }
 
-// TestWTWatchWorktreesPruneAllScoped covers SEE-1801 §SPEC-012's --prune-all:
-// root validation rejects oversized roots, pruning removes every non-workspace
-// project_id inside the scan root from chunks and documents, and rows outside
-// the scan root or under a workspace: prefix are untouched.
-func TestWTWatchWorktreesPruneAllScoped(t *testing.T) {
+// TestWTSLifecyclePruneAllScoped covers §SPEC-009(f)'s --prune-all: root
+// validation rejects oversized roots, pruning removes every non-workspace
+// project_id inside the scan root from the dedicated worktree tables (data
+// rows and registry rows alike), and baseline rows plus out-of-root worktrees
+// are untouched.
+func TestWTSLifecyclePruneAllScoped(t *testing.T) {
 	if _, err := validatePruneScanRoot(""); err == nil {
 		t.Fatal("empty --scan-root must be rejected")
 	}
@@ -171,7 +173,7 @@ func TestWTWatchWorktreesPruneAllScoped(t *testing.T) {
 
 	seed := func(projectID, rel string) {
 		t.Helper()
-		st, err := store.NewPostgresStore(ctx, dsn, projectID, dims, ns)
+		st, err := store.NewWorktreePostgresStore(ctx, dsn, projectID, dims, ns)
 		if err != nil {
 			t.Fatalf("store %s: %v", projectID, err)
 		}
@@ -186,26 +188,56 @@ func TestWTWatchWorktreesPruneAllScoped(t *testing.T) {
 		if err := st.SaveDocument(ctx, store.Document{Path: projectID + "/" + rel, Hash: rel + "-hash", ChunkIDs: []string{"c1"}}); err != nil {
 			t.Fatalf("seed doc %s: %v", projectID, err)
 		}
+		if err := st.Registry().EnsureEntry(ctx, projectID, time.Now()); err != nil {
+			t.Fatalf("seed registry %s: %v", projectID, err)
+		}
 	}
 	wtInside := scanRoot + "/task-x/workdir/repo-x"
 	wtOutside := outsideRoot + "/task-y/workdir/repo-y"
 	seed(wtInside, "a.go")
 	seed(wtOutside, "a.go")
-	seed("workspace:Seed", "proj/main.go")
+
+	// One baseline row (workspace rows never live in the worktree tables, but
+	// the prune must also leave the baseline chunks/documents alone).
+	baseline, err := store.NewPostgresStore(ctx, dsn, "workspace:Seed", dims, ns)
+	if err != nil {
+		t.Fatalf("baseline store: %v", err)
+	}
+	defer baseline.Close()
+	if err := baseline.SaveChunks(ctx, []store.Chunk{{
+		ID: "Seed/proj/prune-guard.go_0", FilePath: "Seed/proj/prune-guard.go", StartLine: 1, EndLine: 2,
+		Content: "prune baseline guard", Vector: append([]float32(nil), vec...),
+		Hash: "prune-guard-hash", ContentHash: "prune-guard-chash", UpdatedAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("seed baseline guard chunk: %v", err)
+	}
+	if err := baseline.SaveDocument(ctx, store.Document{Path: "Seed/proj/prune-guard.go", Hash: "prune-guard-hash", ChunkIDs: []string{"Seed/proj/prune-guard.go_0"}}); err != nil {
+		t.Fatalf("seed baseline guard doc: %v", err)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(cctx, dsn)
+		if err != nil {
+			t.Errorf("cleanup connect: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close(cctx) }()
+		if _, err := conn.Exec(cctx, `DELETE FROM chunks WHERE project_id=$1 AND hash='prune-guard-hash'`, "workspace:Seed"); err != nil {
+			t.Errorf("cleanup baseline chunk: %v", err)
+		}
+		if _, err := conn.Exec(cctx, `DELETE FROM documents WHERE project_id=$1 AND hash='prune-guard-hash'`, "workspace:Seed"); err != nil {
+			t.Errorf("cleanup baseline doc: %v", err)
+		}
+	})
 
 	counts := func(projectID string) (*store.IndexStats, error) {
-		st, err := store.NewPostgresStore(ctx, dsn, projectID, dims, ns)
+		st, err := store.NewWorktreePostgresStore(ctx, dsn, projectID, dims, ns)
 		if err != nil {
 			return nil, err
 		}
 		defer st.Close()
 		return st.GetStats(ctx)
-	}
-	// Baseline rows are shared with other tests in this database, so survival
-	// is asserted as a zero delta around the prune, never as absolute counts.
-	seedBefore, err := counts("workspace:Seed")
-	if err != nil {
-		t.Fatalf("workspace stats before prune: %v", err)
 	}
 
 	removed, err := pruneAllWorktreeData(ctx, dsn, scanRoot)
@@ -223,6 +255,19 @@ func TestWTWatchWorktreesPruneAllScoped(t *testing.T) {
 	if insideStats.TotalFiles != 0 || insideStats.TotalChunks != 0 {
 		t.Fatalf("pruned project must have zero rows: %+v", insideStats)
 	}
+	insideReg, err := store.NewWorktreePostgresStore(ctx, dsn, wtInside, dims, ns)
+	if err != nil {
+		t.Fatalf("inside registry store: %v", err)
+	}
+	defer insideReg.Close()
+	insideState, err := insideReg.Registry().State(ctx, wtInside)
+	if err != nil {
+		t.Fatalf("inside registry state: %v", err)
+	}
+	if insideState != "" {
+		t.Fatalf("the pruned project's registry row must be gone, state=%q", insideState)
+	}
+
 	outsideStats, err := counts(wtOutside)
 	if err != nil {
 		t.Fatalf("outside stats: %v", err)
@@ -230,12 +275,13 @@ func TestWTWatchWorktreesPruneAllScoped(t *testing.T) {
 	if outsideStats.TotalFiles != 1 || outsideStats.TotalChunks != 1 {
 		t.Fatalf("out-of-root project must be untouched: %+v", outsideStats)
 	}
-	seedAfter, err := counts("workspace:Seed")
+	outsideReg, err := store.NewWorktreePostgresStore(ctx, dsn, wtOutside, dims, ns)
 	if err != nil {
-		t.Fatalf("workspace stats after prune: %v", err)
+		t.Fatalf("outside registry store: %v", err)
 	}
-	if seedAfter.TotalFiles != seedBefore.TotalFiles || seedAfter.TotalChunks != seedBefore.TotalChunks {
-		t.Fatalf("workspace:Seed rows must survive pruning: before=%+v after=%+v", seedBefore, seedAfter)
+	defer outsideReg.Close()
+	if state, err := outsideReg.Registry().State(ctx, wtOutside); err != nil || state == "" {
+		t.Fatalf("the out-of-root project's registry row must survive: state=%q err=%v", state, err)
 	}
 
 	// A second prune finds nothing left to do.

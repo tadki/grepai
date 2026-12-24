@@ -24,6 +24,14 @@ type wtFakeEnv struct {
 	allowed    map[string]bool   // normalized origins that may be indexed
 	withData   map[string]bool
 
+	registryStates map[string]string // root -> lifecycle state (nil = no registry)
+	touches        []string
+	sweeps         int
+
+	// appendGates optionally block a reconcile right after its dispatch is
+	// recorded, so tests can observe which roots took the dispatch slots.
+	appendGates map[string]func(rootSlash string)
+
 	now     time.Time
 	recn    []string
 	recyc   []string
@@ -94,8 +102,14 @@ func (e *wtFakeEnv) nowFn() time.Time {
 
 func (e *wtFakeEnv) reconcileFn(_ context.Context, rootSlash string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.recn = append(e.recn, rootSlash)
+	gate := e.appendGates[rootSlash]
+	e.mu.Unlock()
+	if gate != nil {
+		// Deterministic dispatch observation: the gate signals the append and
+		// then blocks until the test releases it, freezing a dispatch slot.
+		gate(rootSlash)
+	}
 	return nil
 }
 
@@ -113,6 +127,48 @@ func (e *wtFakeEnv) candidatesFn() []string {
 	}
 	sort.Strings(roots)
 	return roots
+}
+
+func (e *wtFakeEnv) registryStatesFn() map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]string, len(e.registryStates))
+	for k, v := range e.registryStates {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *wtFakeEnv) touchFn(rootSlash string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.touches = append(e.touches, rootSlash)
+	return nil
+}
+
+func (e *wtFakeEnv) idleSweepFn(_ context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sweeps++
+	return nil
+}
+
+func (e *wtFakeEnv) sweepCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sweeps
+}
+
+func (e *wtFakeEnv) touched(root string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, r := range e.touches {
+		if r == root {
+			n++
+		}
+	}
+	return n
 }
 
 func (e *wtFakeEnv) reconcileCount(root string) int {
@@ -150,23 +206,28 @@ func (s statInfoOnly) Sys() any           { return nil }
 
 func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 	return &wtWatcher{
-		scanRoot:        scanRoot,
-		scanInterval:    30 * time.Second,
-		idleInterval:    5 * time.Minute,
-		confirmInterval: 5 * time.Second,
-		discoveryRounds: 2,
+		scanRoot:          scanRoot,
+		scanInterval:      10 * time.Second,
+		idleInterval:      5 * time.Minute,
+		confirmInterval:   5 * time.Second,
+		discoveryRounds:   2,
+		idleSweepInterval: 60 * time.Second,
+		idleTTL:           24 * time.Hour,
 		env: wtEnv{
-			statFunc:         env.stat,
-			lockHeldFunc:     env.lockHeldFn,
-			daemonActiveFunc: env.daemonLiveFn,
-			originOfFunc:     env.originOfFn,
-			allowedOrigins:   env.allowedOriginsFn,
-			hasProjectData:   env.hasProjectDataFn,
-			sleepFunc:        env.sleepFn,
-			nowFunc:          env.nowFn,
-			reconcileFunc:    env.reconcileFn,
-			recycleFunc:      env.recycleFn,
-			candidatesFunc:   env.candidatesFn,
+			statFunc:           env.stat,
+			lockHeldFunc:       env.lockHeldFn,
+			daemonActiveFunc:   env.daemonLiveFn,
+			originOfFunc:       env.originOfFn,
+			allowedOrigins:     env.allowedOriginsFn,
+			hasProjectData:     env.hasProjectDataFn,
+			sleepFunc:          env.sleepFn,
+			nowFunc:            env.nowFn,
+			reconcileFunc:      env.reconcileFn,
+			recycleFunc:        env.recycleFn,
+			candidatesFunc:     env.candidatesFn,
+			registryStatesFunc: env.registryStatesFn,
+			touchFunc:          env.touchFn,
+			idleSweepFunc:      env.idleSweepFn,
 		},
 		tracked:   map[string]*wtTrackState{},
 		seenCount: map[string]int{},
@@ -254,13 +315,12 @@ func TestWTWorktreeDiscoveryLifecycleAndTracking(t *testing.T) {
 	}
 }
 
-// TestWTWorktreeDeletionConfirmAndRestartRebuild covers SEE-1801 §SPEC-010's
-// delete semantics and restart rebuild: deletion needs two consecutive
-// missing observations with the confirm interval in between (a directory
-// restored in between survives), recycling touches only the vanished
-// worktree, and a restart rebuild adopts exactly the active or already
-// indexed directories that still exist on disk.
-func TestWTWorktreeDeletionConfirmAndRestartRebuild(t *testing.T) {
+// TestWTSLifecycleDirVanishRecycles covers §SPEC-009(a)'s directory-aligned
+// recycle: deletion needs two consecutive missing observations with the
+// confirm interval in between (a directory restored in between survives),
+// recycling touches only the vanished worktree, and a restart rebuild adopts
+// exactly the active or already indexed directories that still exist on disk.
+func TestWTSLifecycleDirVanishRecycles(t *testing.T) {
 	env := newWTFakeEnv()
 	scanRoot := filepath.ToSlash(filepath.Clean(t.TempDir()))
 
@@ -363,4 +423,74 @@ func taskDirFor(rootSlash string) string {
 		return rootSlash
 	}
 	return strings.Join(parts[:len(parts)-2], "/")
+}
+
+// TestWTSLifecycleLastUsedRefreshedByQueryOrActiveTask covers §SPEC-009(c)'s
+// watcher face: every round the watcher refreshes last_used_at for worktrees
+// whose owning task is still active, and never for idle ones — the query-side
+// refresh is covered by the mcp package's TestWTSQueryTouchUpdatesLastUsed.
+func TestWTSLifecycleLastUsedRefreshedByQueryOrActiveTask(t *testing.T) {
+	env := newWTFakeEnv()
+	scanRoot := filepath.ToSlash(filepath.Clean(t.TempDir()))
+	rootActive := scanRoot + "/task-live/workdir/repo-live"
+	rootIdle := scanRoot + "/task-done/workdir/repo-done"
+	for _, r := range []string{rootActive, rootIdle} {
+		env.dirs[r] = true
+		env.origins[r] = "github.com/tadki/dev-forge"
+	}
+	env.allowed["github.com/tadki/dev-forge"] = true
+	env.lockHeld[taskDirFor(rootActive)] = true
+	env.withData[rootIdle] = true // adopted as idle history worktree
+
+	w := wtNewTestWatcher(scanRoot, env)
+	w.round(context.Background()) // sighting 1 (debounce)
+	w.round(context.Background()) // rootActive adopted; its reconcile is its own use
+	w.round(context.Background()) // first round where the tracked root is touched
+
+	if env.touched(rootActive) == 0 {
+		t.Fatal("an active worktree must have its last_used_at refreshed every round")
+	}
+	if env.touched(rootIdle) != 0 {
+		t.Fatal("an idle worktree must not refresh last_used_at from the watcher")
+	}
+
+	// The refresh follows the live task, not just tracking: once the task
+	// ends, touching stops.
+	env.lockHeld[taskDirFor(rootActive)] = false
+	w.round(context.Background())
+	if got := env.touched(rootActive); got != 1 {
+		t.Fatalf("after the task ends the worktree must not be touched again, touches=%d", got)
+	}
+}
+
+// TestWTSLifecycleRecycledScopeRebuildsOnUse covers §SPEC-009(d)'s watcher
+// face: a recycled scope that was queried (registry flipped to pending) is
+// adopted and rebuilt even though its task is inactive and its data rows are
+// gone — the query itself is the use that brings the index back.
+func TestWTSLifecycleRecycledScopeRebuildsOnUse(t *testing.T) {
+	env := newWTFakeEnv()
+	scanRoot := filepath.ToSlash(filepath.Clean(t.TempDir()))
+	rootQueried := scanRoot + "/task-old/workdir/repo-queried"
+	rootUntouched := scanRoot + "/task-old2/workdir/repo-untouched"
+	for _, r := range []string{rootQueried, rootUntouched} {
+		env.dirs[r] = true
+		env.origins[r] = "github.com/tadki/dev-forge"
+	}
+	env.allowed["github.com/tadki/dev-forge"] = true
+	// Both scopes were recycled: no data, no active task. Only the queried
+	// one has its registry row flipped to pending by the query.
+	env.registryStates = map[string]string{
+		rootQueried:   "pending",
+		rootUntouched: "recycled",
+	}
+
+	w := wtNewTestWatcher(scanRoot, env)
+	w.round(context.Background())
+
+	if !w.isTracked(rootQueried) || env.reconcileCount(rootQueried) != 1 {
+		t.Fatal("a pending (recycled-then-queried) scope must be adopted and rebuilt")
+	}
+	if w.isTracked(rootUntouched) || env.reconcileCount(rootUntouched) != 0 {
+		t.Fatal("a recycled scope nobody queried must stay dormant")
+	}
 }
