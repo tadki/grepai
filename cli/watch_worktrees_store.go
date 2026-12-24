@@ -246,6 +246,9 @@ type wtPassOptions struct {
 	// marker; returning false aborts the pass without any further writes
 	// (§SPEC-020: a vanished/recycled scope is never resurrected).
 	guard func() bool
+	// inlineTimeout caps a single inline embed in a bounded pass
+	// (§SPEC-028); zero means no per-file cap (rescan/catch-up mode).
+	inlineTimeout time.Duration
 	// freshSince, when non-zero, makes a bounded (non-rescan) pass inline
 	// only candidates at or after this wall-clock watermark — older ones are
 	// backlog and are left to the catch-up executor (§SPEC-026). Rescan mode
@@ -486,7 +489,17 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			if overBudget() {
 				break
 			}
-			n, indexErr := idx.IndexFile(ctx, c.file)
+			// Hard per-embed timeout (§SPEC-028): a hung embed must not hold
+			// the regular slot until the Ollama client's 60s timeout. A timed
+			// out file stays a hash mismatch (old document row, chunks
+			// deleted but new ones unsaved), so the catch-up pass is
+			// guaranteed to re-index it.
+			indexCtx, cancelIndex := context.WithCancel(ctx)
+			if opts.inlineTimeout > 0 {
+				indexCtx, cancelIndex = context.WithTimeout(ctx, opts.inlineTimeout)
+			}
+			n, indexErr := idx.IndexFile(indexCtx, c.file)
+			cancelIndex()
 			entry := cache[c.file.Path]
 			entry.needs = false
 			cache[c.file.Path] = entry

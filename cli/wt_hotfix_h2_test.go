@@ -27,18 +27,17 @@ import (
 type wtTokenEmbedStub struct {
 	*httptest.Server
 	entered chan string
-	release chan struct{}
 
-	mu      sync.Mutex
-	prompts []string
+	mu       sync.Mutex
+	prompts  []string
+	released int64
+	cond     *sync.Cond
 }
 
 func newWTTokenEmbedStub(t *testing.T) *wtTokenEmbedStub {
 	t.Helper()
-	stub := &wtTokenEmbedStub{
-		entered: make(chan string, 32),
-		release: make(chan struct{}, 32),
-	}
+	stub := &wtTokenEmbedStub{entered: make(chan string, 32)}
+	stub.cond = sync.NewCond(&stub.mu)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
@@ -46,19 +45,40 @@ func newWTTokenEmbedStub(t *testing.T) *wtTokenEmbedStub {
 		}
 		_ = json.Unmarshal(body, &req)
 		stub.mu.Lock()
+		seq := int64(len(stub.prompts) + 1)
 		stub.prompts = append(stub.prompts, req.Prompt)
 		stub.mu.Unlock()
 		select {
 		case stub.entered <- req.Prompt:
 		default:
 		}
-		<-stub.release
+		// Wait until this request's sequence number is released (§: the N-th
+		// releaseOne() call lets the N-th embed through).
+		stub.mu.Lock()
+		for stub.released < seq {
+			stub.cond.Wait()
+		}
+		stub.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"embedding":[1,1,1]}`))
 	}))
 	stub.Server = srv
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		stub.mu.Lock()
+		stub.released = 1 << 40 // release everything on teardown
+		stub.cond.Broadcast()
+		stub.mu.Unlock()
+		srv.Close()
+	})
 	return stub
+}
+
+// ReleaseOne lets the next unreleased embed request through.
+func (s *wtTokenEmbedStub) ReleaseOne() {
+	s.mu.Lock()
+	s.released++
+	s.cond.Broadcast()
+	s.mu.Unlock()
 }
 
 func (s *wtTokenEmbedStub) allPrompts() []string {
@@ -162,19 +182,19 @@ func TestWTSFreshEditIndexedBeforeBacklog(t *testing.T) {
 
 	// Let b.go finish: the next embeds must be the mid-pass edits first, then
 	// the remaining (older) backlog.
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	if p := wtWaitEmbed(t, stub); !strings.Contains(p, "FreshMidPassEdit") {
 		t.Fatalf("the fresh file must be indexed before the backlog, got prompt %.60q", p)
 	}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	if p := wtWaitEmbed(t, stub); !strings.Contains(p, "Old2ModifiedMidPass") {
 		t.Fatalf("the modified backlog file must be indexed before the rest of the backlog, got prompt %.60q", p)
 	}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	p3 := wtWaitEmbed(t, stub)
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	p4 := wtWaitEmbed(t, stub)
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	if !(strings.Contains(p3, "Old3Backlog") && strings.Contains(p4, "Old1Backlog")) {
 		t.Fatalf("the remaining backlog must be indexed after the mid-pass edits, got %.60q then %.60q", p3, p4)
 	}
@@ -251,9 +271,9 @@ func TestWTSRegularPassBoundedAndHandsOffBacklog(t *testing.T) {
 		}
 	}
 	// Free the catch-up: it converges the backlog.
-	stub.release <- struct{}{}
-	stub.release <- struct{}{}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
+	stub.ReleaseOne()
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 	for i := 1; i <= 3; i++ {
 		name := "backlog" + string(rune('0'+i)) + ".go"
@@ -271,8 +291,8 @@ func TestWTSRegularPassBoundedAndHandsOffBacklog(t *testing.T) {
 		wtWriteFile(t, filepath.Join(fx.root, name), body)
 		wtSetMtime(t, filepath.Join(fx.root, name), now.Add(time.Duration(i)*time.Second))
 	}
-	stub.release <- struct{}{} // budget for the two inline fresh files
-	stub.release <- struct{}{}
+	stub.ReleaseOne() // budget for the two inline fresh files
+	stub.ReleaseOne()
 	if err := runner.reconcile(ctx, fx.rootSlash); err != nil {
 		t.Fatalf("fresh-edits reconcile: %v", err)
 	}
@@ -290,8 +310,8 @@ func TestWTSRegularPassBoundedAndHandsOffBacklog(t *testing.T) {
 		t.Fatal("the inline budget must go to the newest fresh edits")
 	}
 	// The catch-up converges the remaining fresh edits.
-	stub.release <- struct{}{}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 	for i := 1; i <= 4; i++ {
 		name := "fresh" + string(rune('0'+i)) + ".go"
@@ -565,7 +585,7 @@ func TestWTSCatchupNeverResurrectsVanishedScope(t *testing.T) {
 
 	// Let A finish; the worker then runs B's queued catch-up, which must
 	// skip without writing.
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 	wtWaitCatchup(t, runner) // A's convergence, then B's skipped task
 
@@ -600,7 +620,7 @@ func TestWTSCatchupNeverResurrectsVanishedScope(t *testing.T) {
 	if err := os.RemoveAll(fxC.root); err != nil {
 		t.Fatalf("remove C dir: %v", err)
 	}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 
 	stC, err := store.NewWorktreePostgresStore(ctx, dsn, fxC.rootSlash, 3, ns)
@@ -690,7 +710,7 @@ func TestWTSLifecycleRecycleWaitsForScopeTask(t *testing.T) {
 	}
 
 	// Finish the task; the recycle then succeeds.
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 	if err := runner.recycle(ctx, fx.rootSlash); err != nil {
 		t.Fatalf("recycle after the task finished: %v", err)
@@ -728,7 +748,7 @@ func TestWTSCatchupReenqueueAfterCompletion(t *testing.T) {
 	if p := wtWaitEmbed(t, stub); !strings.Contains(p, "FastBetaChanged") {
 		t.Fatalf("seed catch-up embed expected, got %.60q", p)
 	}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 
 	st, err := store.NewWorktreePostgresStore(ctx, dsn, fx.rootSlash, 3, ns)
@@ -749,7 +769,7 @@ func TestWTSCatchupReenqueueAfterCompletion(t *testing.T) {
 		if p := wtWaitEmbed(t, stub); !strings.Contains(p, "ReenqueueBody") {
 			t.Fatalf("round %d catch-up embed expected, got %.60q", round, p)
 		}
-		stub.release <- struct{}{}
+		stub.ReleaseOne()
 		wtWaitCatchup(t, runner)
 		if !wtHasDoc(t, ctx, st, fx.rootSlash+"/"+name) {
 			t.Fatalf("round %d: %s must be indexed by the re-enqueued catch-up", round, name)

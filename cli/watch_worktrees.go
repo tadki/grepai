@@ -192,7 +192,12 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 func newWTWatcher(ctx context.Context, ws *config.Workspace, scanRoot string,
 	scanInterval, idleInterval, confirmInterval, idleTTL time.Duration, discoveryRounds int,
 ) *wtWatcher {
-	runner := &wtIndexRunner{ws: ws, origins: newWTOriginResolver(ws), idleTTL: idleTTL}
+	runner := &wtIndexRunner{
+		ws:           ws,
+		origins:      newWTOriginResolver(ws),
+		idleTTL:      idleTTL,
+		processEpoch: time.Now(), // §SPEC-026/027 restart boundary: actually effective
+	}
 	daemonChecker := &wtDaemonChecker{}
 	return &wtWatcher{
 		scanRoot:          scanRoot,

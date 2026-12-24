@@ -49,15 +49,22 @@ type wtIndexRunner struct {
 	regularPassMaxFiles    int
 	regularPassMaxDuration time.Duration
 
-	// Freshness watermarks (§SPEC-026): per scope, the start time of the most
-	// recent regular pass. Only files modified at/after it (minus a small
-	// slack) are "fresh" and eligible for the inline budget. The first pass
-	// after process start uses startTime, so an edit made after the restart
-	// (but before the scope's first pass) is still fresh.
+	// Freshness watermarks (§SEE-1808 H2 §SPEC-026/§SPEC-027): per scope, the
+	// start time of the most recent regular pass AND the moment its seed
+	// completed — the freshness boundary is the LATER of the two (with a
+	// small slack), so a checkout's pre-seed diff files are never "fresh".
+	// processEpoch is the watcher's start time (set by newWTWatcher): on
+	// first contact after a restart it seeds the boundary, keeping an edit
+	// made after the restart fresh.
 	watermarkMu  sync.Mutex
 	watermarks   map[string]time.Time
-	startTime    time.Time
+	seedDoneMu   sync.Mutex
+	seedDone     map[string]time.Time
 	processEpoch time.Time
+
+	// inlineFileTimeout caps a single inline embed in the regular slot
+	// (§SPEC-028); zero falls back to wtInlineFileTimeout.
+	inlineFileTimeout time.Duration
 }
 
 // errScopeTaskBusy is returned by recycle when an index task currently holds
@@ -71,19 +78,55 @@ const (
 	// occupied long enough to starve a fresh worktree's seed.
 	wtDefaultRegularPassFiles    = 8
 	wtDefaultRegularPassDuration = 5 * time.Second
-	// wtFreshEditSlack widens the freshness watermark so second-granularity
-	// mtimes and scheduling skew cannot demote a genuine fresh edit.
-	wtFreshEditSlack = time.Minute
+	// wtFreshEditSlack widens the freshness watermark against scheduling
+	// skew; kept small (§SPEC-027: at most 2 seconds) so a checkout's
+	// pre-seed diff files are never mistaken for fresh edits.
+	wtFreshEditSlack = 2 * time.Second
+	// wtInlineFileTimeout caps a single inline embed in the regular slot
+	// (§SPEC-028): a hung embed must not hold the slot until the Ollama
+	// client's 60s timeout; the timed-out file is handed to catch-up.
+	wtInlineFileTimeout = 5 * time.Second
 )
+
+// inlineFileBudget returns the per-inline-embed timeout.
+func (r *wtIndexRunner) inlineFileBudget() time.Duration {
+	if r.inlineFileTimeout > 0 {
+		return r.inlineFileTimeout
+	}
+	return wtInlineFileTimeout
+}
+
+// markSeedCompleted records the moment a scope's baseline seed finished: the
+// authoritative freshness boundary for a just-seeded worktree (§SPEC-027) —
+// checkout-written diff files predate it and are backlog, edits after it are
+// fresh.
+func (r *wtIndexRunner) markSeedCompleted(rootSlash string, at time.Time) {
+	r.seedDoneMu.Lock()
+	defer r.seedDoneMu.Unlock()
+	if r.seedDone == nil {
+		r.seedDone = map[string]time.Time{}
+	}
+	if at.After(r.seedDone[rootSlash]) {
+		r.seedDone[rootSlash] = at
+	}
+}
+
+func (r *wtIndexRunner) seedCompletedAt(rootSlash string) (time.Time, bool) {
+	r.seedDoneMu.Lock()
+	defer r.seedDoneMu.Unlock()
+	at, ok := r.seedDone[rootSlash]
+	return at, ok
+}
 
 // beginPassWindow records this regular pass's start as the scope's new
 // freshness watermark and returns the boundary a file must be at/after to
-// count as a fresh edit: the previous watermark (or the process start time on
-// first contact), widened by the slack. The three start points §SPEC-026
-// requires are covered: a freshly seeded scope (previous pass = the seed
-// pass), a scope first seen after a process restart (previous = process
-// start), and a scope whose previous pass left fresh files unprocessed
-// (previous = that pass's start).
+// count as a fresh edit: the LATER of the previous regular pass's start and
+// the scope's seed completion (process start on first contact), widened by
+// the slack. That covers every §SPEC-026/§SPEC-027 start point: a freshly
+// seeded worktree (boundary = seed completion, so checkout-written diff
+// files are backlog and post-seed edits are fresh), a scope first seen after
+// a process restart (boundary = process start), and a scope whose previous
+// pass left fresh files unprocessed (boundary = that pass's start).
 func (r *wtIndexRunner) beginPassWindow(rootSlash string) time.Time {
 	now := time.Now()
 	r.watermarkMu.Lock()
@@ -93,16 +136,17 @@ func (r *wtIndexRunner) beginPassWindow(rootSlash string) time.Time {
 	}
 	previous, ok := r.watermarks[rootSlash]
 	if !ok {
-		previous = r.startTime
-		if previous.IsZero() {
-			previous = r.processEpoch
-		}
+		previous = r.processEpoch
 		if previous.IsZero() {
 			previous = now
 		}
 	}
+	boundary := previous
+	if seedAt, hasSeed := r.seedCompletedAt(rootSlash); hasSeed && seedAt.After(boundary) {
+		boundary = seedAt
+	}
 	r.watermarks[rootSlash] = now
-	return previous.Add(-wtFreshEditSlack)
+	return boundary.Add(-wtFreshEditSlack)
 }
 
 func (r *wtIndexRunner) regularPassBudget() (int, time.Duration) {
@@ -523,6 +567,10 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		if err := wtStore.SaveDocument(ctx, marker); err != nil {
 			return fmt.Errorf("failed to write seed marker for %s: %w", rootSlash, err)
 		}
+		// The seed completion moment is the just-seeded scope's freshness
+		// watermark (§SPEC-027): checkout-written diff files predate it and
+		// are backlog, not fresh edits.
+		r.markSeedCompleted(rootSlash, time.Now())
 		// Fast ready (§SEE-1808 H1 goal 2): when the baseline had rows for
 		// this prefix, the copied corpus already matches the baseline exactly
 		// — release queries immediately and let the dedicated catch-up slot
@@ -570,10 +618,11 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		return true
 	}
 	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{
-		maxFiles:    maxFiles,
-		maxDuration: maxDuration,
-		freshSince:  freshSince,
-		guard:       guard,
+		maxFiles:      maxFiles,
+		maxDuration:   maxDuration,
+		inlineTimeout: r.inlineFileBudget(),
+		freshSince:    freshSince,
+		guard:         guard,
 	})
 	if err != nil {
 		return err
@@ -598,6 +647,17 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	return nil
 }
 
+// forgetScope drops a recycled scope's bookmark state (§SPEC-027 LOW: the
+// watermark maps would otherwise keep a recycled scope forever).
+func (r *wtIndexRunner) forgetScope(rootSlash string) {
+	r.watermarkMu.Lock()
+	delete(r.watermarks, rootSlash)
+	r.watermarkMu.Unlock()
+	r.seedDoneMu.Lock()
+	delete(r.seedDone, rootSlash)
+	r.seedDoneMu.Unlock()
+}
+
 func (r *wtIndexRunner) recycle(ctx context.Context, rootSlash string) error {
 	// Recycle is mutually exclusive with any index task on the scope
 	// (§SPEC-020): a running task defers the recycle to a later round.
@@ -613,6 +673,7 @@ func (r *wtIndexRunner) recycle(ctx context.Context, rootSlash string) error {
 	if err := inner.DeleteProjectData(ctx, rootSlash); err != nil {
 		return fmt.Errorf("failed to recycle %s: %w", rootSlash, err)
 	}
+	r.forgetScope(rootSlash)
 	return nil
 }
 
