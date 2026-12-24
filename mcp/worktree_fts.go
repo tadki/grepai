@@ -106,41 +106,9 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 	// digest query. Detect the old shape and rebuild the bookkeeping table —
 	// losing only the skip-unchanged optimization for one pass, never any
 	// lexical data (§SEE-1808 R2 LOW-4).
-	infoRows, err := db.QueryContext(ctx, `PRAGMA table_info(wt_sync_digest)`)
-	if err != nil {
+	if err := migrateWtSyncDigestSchema(ctx, db, s.dbPath); err != nil {
 		db.Close()
-		return fmt.Errorf("failed to inspect wt_sync_digest in %s: %w", s.dbPath, err)
-	}
-	hasVersion := false
-	for infoRows.Next() {
-		var cid int
-		var name, colType string
-		var notNull, pk int
-		var dflt sql.NullString
-		if err := infoRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			infoRows.Close()
-			db.Close()
-			return fmt.Errorf("failed to scan wt_sync_digest schema in %s: %w", s.dbPath, err)
-		}
-		if name == "chunk_version" {
-			hasVersion = true
-		}
-	}
-	infoRows.Close()
-	if err := infoRows.Err(); err != nil {
-		db.Close()
-		return fmt.Errorf("failed to iterate wt_sync_digest schema in %s: %w", s.dbPath, err)
-	}
-	if !hasVersion {
-		if _, err := db.ExecContext(ctx, `DROP TABLE wt_sync_digest`); err != nil {
-			db.Close()
-			return fmt.Errorf("failed to drop outdated wt_sync_digest in %s: %w", s.dbPath, err)
-		}
-		if _, err := db.ExecContext(ctx, `CREATE TABLE wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`); err != nil {
-			db.Close()
-			return fmt.Errorf("failed to rebuild wt_sync_digest in %s: %w", s.dbPath, err)
-		}
-		log.Printf("worktree lexical syncer: rebuilt wt_sync_digest from the pre-R1 shape")
+		return err
 	}
 
 	pool, err := pgxpool.New(ctx, s.dsn)
@@ -156,6 +124,45 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 		s.db.Close()
 		s.db = nil
 		return err
+	}
+	return nil
+}
+
+// migrateWtSyncDigestSchema detects a wt_sync_digest written before the R1
+// reshape (no chunk_version column), which would fail every digest query,
+// and rebuilds the bookkeeping table — losing only the skip-unchanged
+// optimization for one pass, never any lexical data (§SEE-1808 R2 LOW-4).
+func migrateWtSyncDigestSchema(ctx context.Context, db *sql.DB, dbPath string) error {
+	infoRows, err := db.QueryContext(ctx, `PRAGMA table_info(wt_sync_digest)`)
+	if err != nil {
+		return fmt.Errorf("failed to inspect wt_sync_digest in %s: %w", dbPath, err)
+	}
+	hasVersion := false
+	for infoRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := infoRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			infoRows.Close()
+			return fmt.Errorf("failed to scan wt_sync_digest schema in %s: %w", dbPath, err)
+		}
+		if name == "chunk_version" {
+			hasVersion = true
+		}
+	}
+	infoRows.Close()
+	if err := infoRows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate wt_sync_digest schema in %s: %w", dbPath, err)
+	}
+	if !hasVersion {
+		if _, err := db.ExecContext(ctx, `DROP TABLE wt_sync_digest`); err != nil {
+			return fmt.Errorf("failed to drop outdated wt_sync_digest in %s: %w", dbPath, err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`); err != nil {
+			return fmt.Errorf("failed to rebuild wt_sync_digest in %s: %w", dbPath, err)
+		}
+		log.Printf("worktree lexical syncer: rebuilt wt_sync_digest from the pre-R1 shape")
 	}
 	return nil
 }
@@ -314,25 +321,50 @@ func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
 // full-scan delete on an UNINDEXED column), and statements commit in
 // transactions of at most 500 rows.
 func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID string) error {
+	desired, err := s.readWorktreeChunkRows(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	meta, err := s.readWtFtsMeta(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	inserts, updates, deletes := classifyWtFtsDelta(desired, meta)
+	return s.applyWtFtsDelta(ctx, projectID, inserts, updates, deletes)
+}
+
+// wtFtsRow is one desired lexical row read from the scope's chunk table;
+// sha carries the content hash the bookkeeping compares before rewriting.
+type wtFtsRow struct {
+	id        string
+	filePath  string
+	startLine int
+	endLine   int
+	content   string
+	sha       string
+}
+
+// wtFtsMetaRow is the bookkeeping kept for one live lexical row: the SQLite
+// rowid to delete through and the content hash it was written with.
+type wtFtsMetaRow struct {
+	rowid int64
+	sha   string
+}
+
+// readWorktreeChunkRows reads the scope's desired rows from its dedicated
+// chunk table, each with its content hash.
+func (s *worktreeFTSSyncer) readWorktreeChunkRows(ctx context.Context, projectID string) (map[string]wtFtsRow, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT id, file_path, start_line, end_line, content FROM grepai_worktree_chunks WHERE project_id = $1`, projectID)
 	if err != nil {
-		return fmt.Errorf("failed to read worktree rows for %q: %w", projectID, err)
+		return nil, fmt.Errorf("failed to read worktree rows for %q: %w", projectID, err)
 	}
-	type ftsRow struct {
-		id        string
-		filePath  string
-		startLine int
-		endLine   int
-		content   string
-		sha       string
-	}
-	desired := map[string]ftsRow{}
+	desired := map[string]wtFtsRow{}
 	for rows.Next() {
-		var r ftsRow
+		var r wtFtsRow
 		if err := rows.Scan(&r.id, &r.filePath, &r.startLine, &r.endLine, &r.content); err != nil {
 			rows.Close()
-			return fmt.Errorf("failed to scan worktree row for %q: %w", projectID, err)
+			return nil, fmt.Errorf("failed to scan worktree row for %q: %w", projectID, err)
 		}
 		sum := sha256.Sum256([]byte(r.content))
 		r.sha = hex.EncodeToString(sum[:])
@@ -340,39 +372,38 @@ func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID strin
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("failed to iterate worktree rows for %q: %w", projectID, err)
+		return nil, fmt.Errorf("failed to iterate worktree rows for %q: %w", projectID, err)
 	}
+	return desired, nil
+}
 
-	meta := map[string]struct {
-		rowid int64
-		sha   string
-	}{}
+// readWtFtsMeta reads the bookkeeping for the scope's live lexical rows.
+func (s *worktreeFTSSyncer) readWtFtsMeta(ctx context.Context, projectID string) (map[string]wtFtsMetaRow, error) {
+	meta := map[string]wtFtsMetaRow{}
 	metaRows, err := s.db.QueryContext(ctx, `SELECT chunk_key, rowid, sha FROM wt_fts_meta WHERE project_id = ?`, projectID)
 	if err != nil {
-		return fmt.Errorf("failed to read lexical meta for %q: %w", projectID, err)
+		return nil, fmt.Errorf("failed to read lexical meta for %q: %w", projectID, err)
 	}
 	for metaRows.Next() {
 		var key string
-		var rowid int64
-		var sha string
-		if err := metaRows.Scan(&key, &rowid, &sha); err != nil {
+		var m wtFtsMetaRow
+		if err := metaRows.Scan(&key, &m.rowid, &m.sha); err != nil {
 			metaRows.Close()
-			return fmt.Errorf("failed to scan lexical meta for %q: %w", projectID, err)
+			return nil, fmt.Errorf("failed to scan lexical meta for %q: %w", projectID, err)
 		}
-		meta[key] = struct {
-			rowid int64
-			sha   string
-		}{rowid, sha}
+		meta[key] = m
 	}
 	metaRows.Close()
 	if err := metaRows.Err(); err != nil {
-		return fmt.Errorf("failed to iterate lexical meta for %q: %w", projectID, err)
+		return nil, fmt.Errorf("failed to iterate lexical meta for %q: %w", projectID, err)
 	}
+	return meta, nil
+}
 
-	// Classify the delta first so each transaction stays under the batch cap.
-	var inserts []ftsRow
-	var updates []ftsRow // delete old rowid + insert
-	var deletes []int64  // rowids
+// classifyWtFtsDelta splits the desired rows against the bookkeeping into
+// inserts, rewrites (delete old rowid + insert) and pure deletes, so each
+// transaction stays under the batch cap.
+func classifyWtFtsDelta(desired map[string]wtFtsRow, meta map[string]wtFtsMetaRow) (inserts, updates []wtFtsRow, deletes []int64) {
 	for key, want := range desired {
 		m, exists := meta[key]
 		if !exists {
@@ -387,7 +418,13 @@ func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID strin
 			deletes = append(deletes, m.rowid)
 		}
 	}
+	return inserts, updates, deletes
+}
 
+// applyWtFtsDelta writes the classified delta in transactions of at most 500
+// rows. Deletes go first, in rowid batches — a rewrite is delete+insert, so
+// the delete pass must land before the insert pass re-adds the key.
+func (s *worktreeFTSSyncer) applyWtFtsDelta(ctx context.Context, projectID string, inserts, updates []wtFtsRow, deletes []int64) error {
 	writeBatch := func(fn func(tx *sql.Tx) error) error {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -404,8 +441,6 @@ func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID strin
 	}
 
 	const batchCap = 500
-	// Deletes first, in rowid batches — a rewrite is delete+insert, so the
-	// delete pass must land before the insert pass re-adds the key.
 	for start := 0; start < len(deletes); start += batchCap {
 		end := start + batchCap
 		if end > len(deletes) {
@@ -424,7 +459,7 @@ func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID strin
 		}
 	}
 
-	applyRow := func(tx *sql.Tx, r ftsRow) (int64, error) {
+	applyRow := func(tx *sql.Tx, r wtFtsRow) (int64, error) {
 		res, err := tx.ExecContext(ctx,
 			`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
 			 VALUES (?, ?, ?, ?, ?, ?)`,

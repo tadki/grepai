@@ -204,76 +204,15 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 	}
 	defer st.Close()
 
-	// Lifecycle touch (§SEE-1808 D7/D8): a query is a "use". First contact
-	// registers the scope as pending (so watch-worktrees builds it), a
-	// recycled scope goes back to pending (the rebuild trigger), and an
-	// existing pending/ready scope just refreshes last_used_at so the 24-hour
-	// idle sweep keeps its hands off it. The pre-touch state decides the
-	// error token below: only a scope the system has never heard of — no
-	// registry row, no data — may answer worktree_not_indexed_or_recycled.
-	prevState, err := st.Registry().State(ctx, rootSlash)
+	prevState, err := registerWorktreeUse(ctx, st, rootSlash)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to check worktree registry: %v", err)), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	now := time.Now()
-	switch prevState {
-	case "":
-		if err := st.Registry().EnsureEntry(ctx, rootSlash, now); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to register worktree: %v", err)), nil
-		}
-	case store.WorktreeStateRecycled:
-		// Re-arm counts as a use: flip to pending AND refresh last_used_at so
-		// the idle sweep cannot re-recycle the scope seconds after it started
-		// rebuilding (§SEE-1808 R1 MEDIUM-1b).
-		if err := st.Registry().Rearm(ctx, rootSlash, now); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to re-arm worktree: %v", err)), nil
-		}
-	default:
-		if err := st.Registry().Touch(ctx, rootSlash, now); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to touch worktree: %v", err)), nil
-		}
+	if err := gateWorktreeReady(ctx, st, rootSlash, prevState); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	// Status gate: without the ready marker nothing is searched, so stale
-	// BM25 rows in the shared SQLite can never leak out of a worktree that is
-	// mid-rebuild or already recycled.
-	marker, err := st.GetDocument(ctx, rootSlash+"/"+wtReadyMarkerRel)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to check worktree index state: %v", err)), nil
-	}
-	if marker == nil {
-		stats, statErr := st.GetStats(ctx)
-		if statErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("failed to check worktree index state: %v", statErr)), nil
-		}
-		if prevState != "" || stats.TotalFiles > 0 || stats.TotalChunks > 0 {
-			return mcp.NewToolResultError(fmt.Sprintf("worktree %s is still being indexed (%s); retry shortly", rootSlash, wtErrIndexing)), nil
-		}
-		return mcp.NewToolResultError(fmt.Sprintf("worktree %s has no index (%s); it was never built or its directory was removed", rootSlash, wtErrNotIndexed)), nil
-	}
-
-	// The lexical leg reads the shared worktree lexical file, not the
-	// baseline seed_fts.sqlite: one in-memory config copy re-points the fts5
-	// path (§SEE-1808 D4/D6). The embedded syncer that maintains the file is
-	// started lazily on this first query; when it cannot come up (or the file
-	// is still missing) this request serves dense-only results instead of
-	// failing the query — the baseline path and search-layer semantics stay
-	// untouched (§SEE-1808 R1 MEDIUM-2).
-	sc := ws.EffectiveSearchConfig()
-	if sc.Hybrid.Enabled && sc.Hybrid.Backend == config.HybridBackendFTS5 && sc.Hybrid.SqlitePath != "" {
-		wtFtsPath := wtFTSPathFor(sc.Hybrid.SqlitePath)
-		if s.wtFtsSyncer == nil {
-			if _, syncErr := ensureWorktreeFTSSyncer(ws.Store.Postgres.DSN, wtFtsPath); syncErr != nil {
-				log.Printf("worktree lexical syncer unavailable for %s: %v", rootSlash, syncErr)
-			}
-		}
-		if _, statErr := os.Stat(wtFtsPath); statErr != nil {
-			log.Printf("worktree %s: lexical file unavailable (%v), serving dense-only for this request", rootSlash, statErr)
-			sc.Hybrid.Enabled = false
-		} else {
-			sc.Hybrid.SqlitePath = wtFtsPath
-		}
-	}
+	sc := routeWorktreeLexical(s, ws, rootSlash, ws.EffectiveSearchConfig())
 
 	emb, err := s.createWorkspaceEmbedder(ws)
 	if err != nil {
@@ -322,4 +261,86 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		return mcp.NewToolResultError(fmt.Sprintf("failed to encode results: %v", err)), nil
 	}
 	return mcp.NewToolResultText(output), nil
+}
+
+// registerWorktreeUse applies the query-side lifecycle bookkeeping
+// (§SEE-1808 D7/D8): a query is a "use". First contact registers the scope
+// as pending (so watch-worktrees builds it), a recycled scope goes back to
+// pending (the rebuild trigger), and an existing pending/ready scope just
+// refreshes last_used_at so the 24-hour idle sweep keeps its hands off it.
+// The returned pre-touch state decides the error token in gateWorktreeReady:
+// only a scope the system has never heard of — no registry row, no data —
+// may answer worktree_not_indexed_or_recycled.
+func registerWorktreeUse(ctx context.Context, st *store.WorktreePostgresStore, rootSlash string) (string, error) {
+	prevState, err := st.Registry().State(ctx, rootSlash)
+	if err != nil {
+		return "", fmt.Errorf("failed to check worktree registry: %v", err)
+	}
+	now := time.Now()
+	switch prevState {
+	case "":
+		if err := st.Registry().EnsureEntry(ctx, rootSlash, now); err != nil {
+			return "", fmt.Errorf("failed to register worktree: %v", err)
+		}
+	case store.WorktreeStateRecycled:
+		// Re-arm counts as a use: flip to pending AND refresh last_used_at so
+		// the idle sweep cannot re-recycle the scope seconds after it started
+		// rebuilding (§SEE-1808 R1 MEDIUM-1b).
+		if err := st.Registry().Rearm(ctx, rootSlash, now); err != nil {
+			return "", fmt.Errorf("failed to re-arm worktree: %v", err)
+		}
+	default:
+		if err := st.Registry().Touch(ctx, rootSlash, now); err != nil {
+			return "", fmt.Errorf("failed to touch worktree: %v", err)
+		}
+	}
+	return prevState, nil
+}
+
+// gateWorktreeReady blocks the search when the worktree index is not ready:
+// without the __wt_ready__ marker nothing is searched, so stale BM25 rows in
+// the shared SQLite can never leak out of a worktree that is mid-rebuild or
+// already recycled.
+func gateWorktreeReady(ctx context.Context, st *store.WorktreePostgresStore, rootSlash, prevState string) error {
+	marker, err := st.GetDocument(ctx, rootSlash+"/"+wtReadyMarkerRel)
+	if err != nil {
+		return fmt.Errorf("failed to check worktree index state: %v", err)
+	}
+	if marker == nil {
+		stats, statErr := st.GetStats(ctx)
+		if statErr != nil {
+			return fmt.Errorf("failed to check worktree index state: %v", statErr)
+		}
+		if prevState != "" || stats.TotalFiles > 0 || stats.TotalChunks > 0 {
+			return fmt.Errorf("worktree %s is still being indexed (%s); retry shortly", rootSlash, wtErrIndexing)
+		}
+		return fmt.Errorf("worktree %s has no index (%s); it was never built or its directory was removed", rootSlash, wtErrNotIndexed)
+	}
+	return nil
+}
+
+// routeWorktreeLexical re-points the worktree query's in-memory hybrid config
+// at the shared worktree lexical file, not the baseline seed_fts.sqlite
+// (§SEE-1808 D4/D6). The embedded syncer that maintains the file is started
+// lazily on the first query; when it cannot come up (or the file is still
+// missing) the query serves dense-only results instead of failing — the
+// baseline path and search-layer semantics stay untouched (§SEE-1808
+// R1 MEDIUM-2).
+func routeWorktreeLexical(s *Server, ws *config.Workspace, rootSlash string, sc config.SearchConfig) config.SearchConfig {
+	if !sc.Hybrid.Enabled || sc.Hybrid.Backend != config.HybridBackendFTS5 || sc.Hybrid.SqlitePath == "" {
+		return sc
+	}
+	wtFtsPath := wtFTSPathFor(sc.Hybrid.SqlitePath)
+	if s.wtFtsSyncer == nil {
+		if _, syncErr := ensureWorktreeFTSSyncer(ws.Store.Postgres.DSN, wtFtsPath); syncErr != nil {
+			log.Printf("worktree lexical syncer unavailable for %s: %v", rootSlash, syncErr)
+		}
+	}
+	if _, statErr := os.Stat(wtFtsPath); statErr != nil {
+		log.Printf("worktree %s: lexical file unavailable (%v), serving dense-only for this request", rootSlash, statErr)
+		sc.Hybrid.Enabled = false
+	} else {
+		sc.Hybrid.SqlitePath = wtFtsPath
+	}
+	return sc
 }
