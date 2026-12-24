@@ -367,12 +367,17 @@ func (r *wtIndexRunner) enqueueCatchup(rootSlash string) {
 // only — the seeded index stays queryable — and a catch-up is never a "use":
 // last_used_at is untouched (§SEE-1808 H1 goal 2).
 func (r *wtIndexRunner) runCatchup(rootSlash string) {
+	acquired := r.tryAcquireScope(rootSlash)
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("watch-worktrees: catch-up %s panicked: %v", rootSlash, p)
 		}
 		r.scopeBusyMu.Lock()
-		delete(r.scopeBusy, rootSlash)
+		if acquired {
+			// Only the holder releases (§SPEC-020): a skipped catch-up must
+			// not clear the flag a regular reconcile still holds.
+			delete(r.scopeBusy, rootSlash)
+		}
 		delete(r.catchupQueued, rootSlash) // re-enqueue is possible once the task ends (§SPEC-021)
 		r.scopeBusyMu.Unlock()
 		if r.catchupDone != nil {
@@ -382,7 +387,7 @@ func (r *wtIndexRunner) runCatchup(rootSlash string) {
 			}
 		}
 	}()
-	if !r.tryAcquireScope(rootSlash) {
+	if !acquired {
 		// A regular reconcile holds the scope; it converges the same delta.
 		log.Printf("watch-worktrees: catch-up for %s skipped, regular reconcile holds the scope", rootSlash)
 		return
