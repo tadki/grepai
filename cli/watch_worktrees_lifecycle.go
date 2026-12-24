@@ -25,17 +25,20 @@ import (
 // wtEnv carries every external interaction of the watcher so the lifecycle
 // state machine is testable without a filesystem, git, Multica or Postgres.
 type wtEnv struct {
-	statFunc         func(string) (os.FileInfo, error)
-	lockHeldFunc     func(taskDir string) (bool, error)
-	daemonActiveFunc func(rootSlash string) bool
-	originOfFunc     func(rootSlash string) (string, error)
-	allowedOrigins   func() map[string]bool
-	hasProjectData   func(rootSlash string) (bool, error)
-	sleepFunc        func(ctx context.Context, d time.Duration) error
-	nowFunc          func() time.Time
-	reconcileFunc    func(ctx context.Context, rootSlash string) error
-	recycleFunc      func(ctx context.Context, rootSlash string) error
-	candidatesFunc   func() []string
+	statFunc           func(string) (os.FileInfo, error)
+	lockHeldFunc       func(taskDir string) (bool, error)
+	daemonActiveFunc   func(rootSlash string) bool
+	originOfFunc       func(rootSlash string) (string, error)
+	allowedOrigins     func() map[string]bool
+	hasProjectData     func(rootSlash string) (bool, error)
+	sleepFunc          func(ctx context.Context, d time.Duration) error
+	nowFunc            func() time.Time
+	reconcileFunc      func(ctx context.Context, rootSlash string) error
+	recycleFunc        func(ctx context.Context, rootSlash string) error
+	candidatesFunc     func() []string
+	registryStatesFunc func() map[string]string
+	touchFunc          func(rootSlash string) error
+	idleSweepFunc      func(ctx context.Context) error
 }
 
 // wtTrackState is the per-worktree bookkeeping: the last completed reconcile
@@ -47,16 +50,19 @@ type wtTrackState struct {
 }
 
 type wtWatcher struct {
-	scanRoot        string
-	scanInterval    time.Duration
-	idleInterval    time.Duration
-	confirmInterval time.Duration
-	discoveryRounds int
-	env             wtEnv
+	scanRoot          string
+	scanInterval      time.Duration
+	idleInterval      time.Duration
+	confirmInterval   time.Duration
+	discoveryRounds   int
+	idleSweepInterval time.Duration
+	idleTTL           time.Duration
+	env               wtEnv
 
-	mu        sync.Mutex
-	tracked   map[string]*wtTrackState
-	seenCount map[string]int
+	mu            sync.Mutex
+	tracked       map[string]*wtTrackState
+	seenCount     map[string]int
+	lastIdleSweep time.Time
 }
 
 func (w *wtWatcher) isTaskActive(root string) bool {
@@ -87,12 +93,47 @@ func taskDirForRoot(rootSlash string) string {
 }
 
 // round runs one scan cycle over the union of discovered candidates and
-// currently tracked roots.
+// currently tracked roots: it refreshes last-used for active tasks, runs the
+// 24-hour idle sweep at its bounded cadence, adopts new worktrees, and
+// dispatches due reconciliations with newly discovered and pending scopes
+// first.
 func (w *wtWatcher) round(ctx context.Context) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	allowed := w.env.allowedOrigins()
+	now := w.env.nowFunc()
+
+	// Registry states drive two decisions (pending-scope rebuild adoption and
+	// due-list priority); one read per round keeps both cheap. A nil result
+	// means "no hints" — adoption and dispatch fall back to the data probe.
+	var registryStates map[string]string
+	if w.env.registryStatesFunc != nil {
+		registryStates = w.env.registryStatesFunc()
+	}
+
+	// A worktree whose owning task is still active is "in use": refresh its
+	// last_used_at every round so the idle sweep can never recycle it while
+	// its task runs.
+	if w.env.touchFunc != nil {
+		for root := range w.tracked {
+			if w.isTaskActive(root) {
+				if err := w.env.touchFunc(root); err != nil {
+					log.Printf("watch-worktrees: last-used refresh for %s failed: %v", root, err)
+				}
+			}
+		}
+	}
+
+	// Idle sweep: bounded to one run per sweep window, independent of the
+	// discovery tick speed.
+	if w.env.idleSweepFunc != nil && (w.lastIdleSweep.IsZero() || now.Sub(w.lastIdleSweep) >= w.idleSweepInterval) {
+		w.lastIdleSweep = now
+		if err := w.env.idleSweepFunc(ctx); err != nil {
+			log.Printf("watch-worktrees: idle sweep failed: %v", err)
+		}
+	}
+
 	roots := map[string]bool{}
 	for _, r := range w.env.candidatesFunc() {
 		roots[r] = true
@@ -106,7 +147,7 @@ func (w *wtWatcher) round(ctx context.Context) {
 	}
 	sort.Strings(names)
 
-	var due []string
+	var duePriority, dueRest []string
 	for _, root := range names {
 		if _, err := w.env.statFunc(root); err != nil {
 			ts, tracked := w.tracked[root]
@@ -159,26 +200,37 @@ func (w *wtWatcher) round(ctx context.Context) {
 			}
 			if ts.lastReconcileAt.IsZero() || now.Sub(ts.lastReconcileAt) >= interval {
 				ts.lastReconcileAt = now
-				due = append(due, root)
+				if registryStates[root] == store.WorktreeStatePending {
+					duePriority = append(duePriority, root)
+				} else {
+					dueRest = append(dueRest, root)
+				}
 			}
 			continue
 		}
 
 		if !active {
 			// Restart rebuild semantics: an untracked, inactive directory is
-			// adopted only when it already holds project data; history
-			// directories without data are never indexed.
+			// adopted when it already holds project data or when its registry
+			// state is pending (a recycled-then-queried scope whose rebuild
+			// was requested by the query side); history directories without
+			// either are never indexed.
 			hasData, err := w.env.hasProjectData(root)
 			if err != nil {
 				log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
 				continue
 			}
-			if !hasData {
+			pendingScope := registryStates[root] == store.WorktreeStatePending
+			if !hasData && !pendingScope {
 				delete(w.seenCount, root)
 				continue
 			}
 			w.tracked[root] = &wtTrackState{lastReconcileAt: now}
 			log.Printf("watch-worktrees: adopted existing index for %s (idle)", root)
+			if pendingScope {
+				// The rebuild was already requested — run it this round.
+				duePriority = append(duePriority, root)
+			}
 			continue
 		}
 
@@ -197,11 +249,14 @@ func (w *wtWatcher) round(ctx context.Context) {
 		// lastReconcileAt now keeps the active/idle cadence correct after it.
 		w.tracked[root] = &wtTrackState{lastReconcileAt: now}
 		log.Printf("watch-worktrees: adopted %s (active, existing data: %v)", root, hasData)
-		due = append(due, root)
+		duePriority = append(duePriority, root)
 	}
 
 	// Global scan concurrency cap; rounds are sequential so each worktree is
-	// reconciled by at most one goroutine at a time.
+	// reconciled by at most one goroutine at a time. Priority scopes (new
+	// discoveries and pending builds) take the first dispatch slots so a
+	// fresh worktree never queues behind steady-state reconciliations.
+	due := append(append([]string(nil), duePriority...), dueRest...)
 	sem := make(chan struct{}, wtMaxConcurrent)
 	var wg sync.WaitGroup
 	for _, root := range due {
@@ -399,16 +454,26 @@ func (o *wtOriginResolver) allowedOrigins() map[string]bool {
 }
 
 func (o *wtOriginResolver) baselineProjectPath(rootSlash string) string {
-	norm, err := o.originOf(rootSlash)
-	if err != nil || norm == "" {
-		return ""
-	}
-	for _, p := range o.ws.Projects {
-		if normalizeGitOrigin(wtGitRemoteURL(p.Path)) == norm {
-			return p.Path
-		}
+	if p := o.baselineProjectEntry(rootSlash); p != nil {
+		return p.Path
 	}
 	return ""
+}
+
+// baselineProjectEntry returns the workspace project whose git origin matches
+// the worktree's origin — its Name provides the baseline file_path prefix
+// (Seed/<Name>/...) the SQL seed matches against.
+func (o *wtOriginResolver) baselineProjectEntry(rootSlash string) *config.ProjectEntry {
+	norm, err := o.originOf(rootSlash)
+	if err != nil || norm == "" {
+		return nil
+	}
+	for i := range o.ws.Projects {
+		if normalizeGitOrigin(wtGitRemoteURL(o.ws.Projects[i].Path)) == norm {
+			return &o.ws.Projects[i]
+		}
+	}
+	return nil
 }
 
 // wtDaemonChecker answers "is the owning Multica task still active" by
@@ -493,10 +558,94 @@ func wtTaskOwnerID(taskDir string) string {
 type wtIndexRunner struct {
 	ws      *config.Workspace
 	origins *wtOriginResolver
+	idleTTL time.Duration
+
+	mu          sync.Mutex
+	registry    *store.WorktreeRegistry
+	registryErr error
 }
 
-func (r *wtIndexRunner) openWorktreeStore(ctx context.Context, rootSlash string) (*store.PostgresStore, error) {
-	inner, err := store.NewPostgresStore(ctx, r.ws.Store.Postgres.DSN, rootSlash,
+// registryAccessor lazily opens one shared registry connection so the
+// per-second discovery tick, the touch refreshes and the sweep do not churn
+// connection pools.
+func (r *wtIndexRunner) registryAccessor() (*store.WorktreeRegistry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.registry != nil || r.registryErr != nil {
+		return r.registry, r.registryErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	reg, err := store.NewWorktreeRegistry(ctx, r.ws.Store.Postgres.DSN)
+	if err != nil {
+		r.registryErr = err
+		return nil, err
+	}
+	r.registry = reg
+	return reg, nil
+}
+
+// registryStates answers the round loop's pending-detection and dispatch
+// priority query; a failure yields an empty map (no priority hints) instead
+// of stopping discovery.
+func (r *wtIndexRunner) registryStates() map[string]string {
+	reg, err := r.registryAccessor()
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	states, err := reg.States(ctx)
+	if err != nil {
+		log.Printf("watch-worktrees: registry states query failed: %v", err)
+		return map[string]string{}
+	}
+	return states
+}
+
+// touch refreshes a worktree's last_used_at (the watcher-side "use" signal:
+// the owning task is still active).
+func (r *wtIndexRunner) touch(rootSlash string) error {
+	reg, err := r.registryAccessor()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return reg.Touch(ctx, rootSlash, time.Now())
+}
+
+// idleSweep implements the 24-hour fallback: every registry scope whose last
+// use (query or active task) is older than idleTTL gets its data recycled
+// and its registry row flipped to recycled, regardless of whether the
+// directory still exists.
+func (r *wtIndexRunner) idleSweep(ctx context.Context) error {
+	reg, err := r.registryAccessor()
+	if err != nil {
+		return fmt.Errorf("failed to open registry for idle sweep: %w", err)
+	}
+	now := time.Now()
+	ids, err := reg.IdleProjects(ctx, r.idleTTL, now)
+	if err != nil {
+		return fmt.Errorf("failed to list idle worktrees: %w", err)
+	}
+	for _, id := range ids {
+		inner, err := r.openWorktreeStore(ctx, id)
+		if err != nil {
+			return err
+		}
+		err = inner.RecycleIdleProject(ctx, id, now)
+		_ = inner.Close()
+		if err != nil {
+			return fmt.Errorf("failed to recycle idle worktree %s: %w", id, err)
+		}
+		log.Printf("watch-worktrees: recycled idle worktree %s (unused for %s)", id, r.idleTTL)
+	}
+	return nil
+}
+
+func (r *wtIndexRunner) openWorktreeStore(ctx context.Context, rootSlash string) (*store.WorktreePostgresStore, error) {
+	inner, err := store.NewWorktreePostgresStore(ctx, r.ws.Store.Postgres.DSN, rootSlash,
 		r.ws.Embedder.GetDimensions(), r.ws.Embedder.CacheNamespace())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open worktree store for %s: %w", rootSlash, err)
@@ -547,10 +696,67 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	}
 
 	wtStore := newWorktreePrefixStore(inner, rootSlash, "workspace:"+r.ws.Name)
-	if err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner); err != nil {
+	registry := inner.Registry()
+	now := time.Now()
+
+	// Lifecycle bookkeeping: first contact registers the scope as pending, a
+	// recycled scope queried or reactivated by its task goes back to pending,
+	// and an ongoing reconcile counts as use.
+	switch state, stateErr := registry.State(ctx, rootSlash); {
+	case stateErr != nil:
+		return fmt.Errorf("failed to read registry state for %s: %w", rootSlash, stateErr)
+	case state == "":
+		if err := registry.EnsureEntry(ctx, rootSlash, now); err != nil {
+			return fmt.Errorf("failed to register worktree %s: %w", rootSlash, err)
+		}
+	case state == store.WorktreeStateRecycled:
+		if err := registry.SetState(ctx, rootSlash, store.WorktreeStatePending, now); err != nil {
+			return fmt.Errorf("failed to re-arm worktree %s: %w", rootSlash, err)
+		}
+	default:
+		if err := registry.Touch(ctx, rootSlash, now); err != nil {
+			return fmt.Errorf("failed to touch worktree %s: %w", rootSlash, err)
+		}
+	}
+
+	// Seed from the baseline before the first reconcile: an INSERT..SELECT
+	// inside Postgres copies the vectors verbatim (no network, no embedder),
+	// and the seeded document hashes make the indexer skip every unchanged
+	// file. The seeded marker keeps this a one-time cost per worktree.
+	if seeded, err := wtStore.GetDocument(ctx, wtSeededMarkerRel); err != nil {
+		return fmt.Errorf("failed to check seed marker for %s: %w", rootSlash, err)
+	} else if seeded == nil {
+		if entry := r.origins.baselineProjectEntry(rootSlash); entry != nil {
+			prefix := r.ws.Name + "/" + entry.Name + "/"
+			chunkN, docN, seedErr := inner.SeedFromBaseline(ctx, "workspace:"+r.ws.Name, prefix)
+			if seedErr != nil {
+				return fmt.Errorf("failed to seed %s from baseline: %w", rootSlash, seedErr)
+			}
+			log.Printf("watch-worktrees: seeded %s from baseline prefix %s (%d chunks, %d docs)", rootSlash, prefix, chunkN, docN)
+			marker := store.Document{
+				Path:     wtSeededMarkerRel,
+				Hash:     wtSeededMarkerHash,
+				ModTime:  time.Now(),
+				ChunkIDs: []string{},
+			}
+			if err := wtStore.SaveDocument(ctx, marker); err != nil {
+				return fmt.Errorf("failed to write seed marker for %s: %w", rootSlash, err)
+			}
+		} else {
+			log.Printf("watch-worktrees: no baseline project matches %s origin, skipping seed", rootSlash)
+		}
+	}
+
+	ready, err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner)
+	if err != nil {
 		return err
 	}
-	log.Printf("watch-worktrees: reconciled %s", rootSlash)
+	if ready {
+		if err := registry.SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
+			return fmt.Errorf("failed to mark worktree %s ready: %w", rootSlash, err)
+		}
+	}
+	log.Printf("watch-worktrees: reconciled %s (ready: %v)", rootSlash, ready)
 	return nil
 }
 
@@ -584,10 +790,11 @@ func validatePruneScanRoot(root string) (string, error) {
 	return filepath.ToSlash(cleaned), nil
 }
 
-// pruneAllWorktreeData deletes every non-workspace project's chunks and
-// documents rows whose project id lies strictly inside the scan root. It
-// connects with pgx directly (never through NewPostgresStore) so a prune with
-// mismatched embedder dimensions can never ALTER the shared vector column.
+// pruneAllWorktreeData deletes every non-workspace project's rows in the
+// dedicated worktree tables (chunks, documents and the registry row) whose
+// project id lies strictly inside the scan root. It connects with pgx
+// directly and never creates the dimension-carrying chunk table: on a
+// database where the worktree tables don't exist there is nothing to prune.
 func pruneAllWorktreeData(ctx context.Context, dsn string, scanRoot string) (int, error) {
 	scanRootSlash, err := validatePruneScanRoot(scanRoot)
 	if err != nil {
@@ -599,10 +806,22 @@ func pruneAllWorktreeData(ctx context.Context, dsn string, scanRoot string) (int
 	}
 	defer func() { _ = conn.Close(ctx) }()
 
+	var chunksTable, docsTable, regTable string
+	if err := conn.QueryRow(ctx,
+		`SELECT COALESCE(to_regclass('public.grepai_worktree_chunks')::text, ''),
+		        COALESCE(to_regclass('public.grepai_worktree_documents')::text, ''),
+		        COALESCE(to_regclass('public.grepai_worktree_registry')::text, '')`,
+	).Scan(&chunksTable, &docsTable, &regTable); err != nil {
+		return 0, fmt.Errorf("failed to check worktree tables for prune: %w", err)
+	}
+	if chunksTable == "" && docsTable == "" {
+		return 0, nil
+	}
+
 	rows, err := conn.Query(ctx,
-		`SELECT DISTINCT project_id FROM chunks
+		`SELECT DISTINCT project_id FROM grepai_worktree_chunks
 		 UNION
-		 SELECT DISTINCT project_id FROM documents`)
+		 SELECT DISTINCT project_id FROM grepai_worktree_documents`)
 	if err != nil {
 		return 0, fmt.Errorf("failed to enumerate projects for prune: %w", err)
 	}
@@ -627,7 +846,7 @@ func pruneAllWorktreeData(ctx context.Context, dsn string, scanRoot string) (int
 
 	removed := 0
 	for _, pid := range candidates {
-		if err := pruneOneWorktreeProject(ctx, conn, pid); err != nil {
+		if err := pruneOneWorktreeProject(ctx, conn, pid, regTable != ""); err != nil {
 			return removed, err
 		}
 		log.Printf("watch-worktrees: pruned project %s", pid)
@@ -637,21 +856,26 @@ func pruneAllWorktreeData(ctx context.Context, dsn string, scanRoot string) (int
 }
 
 // pruneOneWorktreeProject commits one project's prune inside its own scope.
-// Both deletes share one transaction per project: a partial prune
-// (chunks gone, documents with the ready marker left) would defeat
-// the query gate exactly like a partial recycle would.
-func pruneOneWorktreeProject(ctx context.Context, conn *pgx.Conn, pid string) error {
+// The three deletes share one transaction per project: a partial prune
+// (data gone, registry row left) would leave the lifecycle state machine
+// claiming a scope whose index rows are already deleted.
+func pruneOneWorktreeProject(ctx context.Context, conn *pgx.Conn, pid string, hasRegistry bool) error {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin prune transaction for %q: %w", pid, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
 
-	if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE project_id = $1`, pid); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM grepai_worktree_chunks WHERE project_id = $1`, pid); err != nil {
 		return fmt.Errorf("failed to prune chunks for %q: %w", pid, err)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE project_id = $1`, pid); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM grepai_worktree_documents WHERE project_id = $1`, pid); err != nil {
 		return fmt.Errorf("failed to prune documents for %q: %w", pid, err)
+	}
+	if hasRegistry {
+		if _, err := tx.Exec(ctx, `DELETE FROM grepai_worktree_registry WHERE project_id = $1`, pid); err != nil {
+			return fmt.Errorf("failed to prune registry row for %q: %w", pid, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit prune for %q: %w", pid, err)

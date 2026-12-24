@@ -38,8 +38,7 @@ func (e *wtDeterministicEmbedder) EmbedBatch(_ context.Context, texts []string) 
 }
 
 func (e *wtDeterministicEmbedder) Dimensions() int { return e.dims }
-
-func (e *wtDeterministicEmbedder) Close() error { return nil }
+func (e *wtDeterministicEmbedder) Close() error    { return nil }
 
 func wtTestDSN(t *testing.T) string {
 	t.Helper()
@@ -61,9 +60,9 @@ func wtTestSearchConfig(sqlitePath string) config.SearchConfig {
 	return cfg
 }
 
-// wtBuildSharedFtsSQLite creates the same table shape the litellm-gateway
-// hybrid_search sync job maintains, then folds the given chunks into it by id
-// exactly the way cmd_sync does (id as the global dict key).
+// wtBuildSharedFtsSQLite creates the same table shape the shared worktree
+// lexical file uses, then folds the given chunks into it (chunk_key = id,
+// file_path values absolute — exactly what the embedded syncer stores).
 func wtBuildSharedFtsSQLite(t *testing.T, path string, all []store.Chunk) {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)
@@ -127,15 +126,16 @@ func wtCountFtsRowsByPrefix(t *testing.T, path, filePrefix string) int {
 	return n
 }
 
-// TestWTWorktreePostgresSharedFtsIsolation covers SEE-1801 §SPEC-011 at the
-// store/searcher level: two worktrees with same-named files plus the
-// workspace baseline coexist in one Postgres, chunk ids stay globally unique
-// so the id-keyed FTS sync cannot fold rows, cached vectors are reused across
-// the workspace scope without an embedder call, hybrid fts5 recall stays
-// inside the requested worktree root (dense leg, BM25 leg and the short-term
-// substring fallback), sibling roots never cross-match, and recycling a
-// worktree zeroes exactly its rows while the SQLite residue is left for the
-// external sync job.
+// TestWTWorktreePostgresSharedFtsIsolation covers §SEE-1808 §SPEC-011 at the
+// store/searcher level: two worktrees with same-named files keep their rows
+// in the dedicated tables (per-scope isolation by construction) while the
+// workspace baseline stays in the baseline tables, the batch cache spans
+// baseline plus own scope without an embedder call, hybrid fts5 recall
+// against the shared worktree lexical file stays inside the requested
+// worktree root (dense leg, BM25 leg and the short-term substring fallback),
+// sibling roots never cross-match, and a store-level recycle zeroes exactly
+// its rows — its lexical rows remain until the 210-side syncer's next pass
+// cleans them (proven in the mcp package's syncer tests).
 func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	dsn := wtTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -148,19 +148,19 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	tmp := t.TempDir()
 	rootA := filepath.ToSlash(filepath.Join(tmp, "dev-forge"))
 	rootB := filepath.ToSlash(filepath.Join(tmp, "dev-forge-assets"))
-	sqlitePath := filepath.Join(tmp, "seed_fts.sqlite")
+	sqlitePath := filepath.Join(tmp, "worktrees_fts.sqlite")
 
 	baseline, err := store.NewPostgresStore(ctx, dsn, "workspace:Seed", dims, ns)
 	if err != nil {
 		t.Fatalf("baseline store: %v", err)
 	}
 	defer baseline.Close()
-	stA, err := store.NewPostgresStore(ctx, dsn, rootA, dims, ns)
+	stA, err := store.NewWorktreePostgresStore(ctx, dsn, rootA, dims, ns)
 	if err != nil {
 		t.Fatalf("worktree A store: %v", err)
 	}
 	defer stA.Close()
-	stB, err := store.NewPostgresStore(ctx, dsn, rootB, dims, ns)
+	stB, err := store.NewWorktreePostgresStore(ctx, dsn, rootB, dims, ns)
 	if err != nil {
 		t.Fatalf("worktree B store: %v", err)
 	}
@@ -173,8 +173,8 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	vec[0] = 1
 
 	seedBaseline := []store.Chunk{{
-		ID: "Seed/proj/main.go_0", FilePath: "Seed/proj/main.go", StartLine: 1, EndLine: 5,
-		Content: "File: Seed/proj/main.go\n\nbaseline seed helper", Vector: append([]float32(nil), vec...),
+		ID: "Seed/proj-wtiso/main.go_0", FilePath: "Seed/proj-wtiso/main.go", StartLine: 1, EndLine: 5,
+		Content: "File: Seed/proj-wtiso/main.go\n\nbaseline seed helper", Vector: append([]float32(nil), vec...),
 		Hash: "seed-hash-0", ContentHash: "hash-shared", UpdatedAt: time.Now(),
 	}}
 	seedA := []store.Chunk{
@@ -200,8 +200,11 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	if err := baseline.SaveChunks(ctx, seedBaseline); err != nil {
 		t.Fatalf("seed baseline chunks: %v", err)
 	}
-	// The wrapper is the production write path: ids and file paths must come
-	// out globally unique per worktree.
+	if err := baseline.SaveDocument(ctx, store.Document{Path: "Seed/proj-wtiso/main.go", Hash: "seed-hash-0", ChunkIDs: []string{"Seed/proj-wtiso/main.go_0"}}); err != nil {
+		t.Fatalf("seed baseline doc: %v", err)
+	}
+	// The wrappers are the production write path: ids and file paths must come
+	// out globally unique per worktree root.
 	if err := wrapperA.SaveChunks(ctx, seedA); err != nil {
 		t.Fatalf("seed worktree A chunks: %v", err)
 	}
@@ -211,35 +214,50 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	if err := wrapperA.SaveDocument(ctx, store.Document{Path: wtReadyMarkerRel, Hash: wtReadyMarkerHash, ModTime: time.Now(), ChunkIDs: []string{}}); err != nil {
 		t.Fatalf("seed worktree A marker: %v", err)
 	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = stA.DeleteProjectData(cctx, rootA)
+		_ = stB.DeleteProjectData(cctx, rootB)
+	})
 
-	// Global id uniqueness across all three scopes.
+	// Per-scope row shape: each dedicated table holds exactly its own scope's
+	// rows with absolute paths; the same relative file name in A and B can
+	// never fold because the scopes are separate tables.
+	chunksAllA, err := stA.GetAllChunks(ctx)
+	if err != nil {
+		t.Fatalf("get all chunks A: %v", err)
+	}
+	if len(chunksAllA) != len(seedA) {
+		t.Fatalf("worktree A must hold %d rows, got %d", len(seedA), len(chunksAllA))
+	}
+	for _, c := range chunksAllA {
+		if !strings.HasPrefix(c.FilePath, rootA+"/") {
+			t.Fatalf("worktree A chunk file_path must be absolute inside its root: %q", c.FilePath)
+		}
+	}
+	chunksAllB, err := stB.GetAllChunks(ctx)
+	if err != nil {
+		t.Fatalf("get all chunks B: %v", err)
+	}
+	if len(chunksAllB) != len(seedB) {
+		t.Fatalf("worktree B must hold %d rows, got %d", len(seedB), len(chunksAllB))
+	}
+	if chunksAllB[0].ID != rootB+"/src/a.py_0" {
+		t.Fatalf("worktree B keeps its own id namespace: %q", chunksAllB[0].ID)
+	}
+
+	// Shared lexical file: A's, B's and the baseline's rows coexist here
+	// exactly as the syncer would store them.
 	var all []store.Chunk
 	all = append(all, seedBaseline...)
-	for _, scope := range []store.VectorStore{stA, stB} {
-		chunks, err := scope.GetAllChunks(ctx)
-		if err != nil {
-			t.Fatalf("get all chunks: %v", err)
-		}
-		all = append(all, chunks...)
-	}
-	seen := map[string]bool{}
-	for _, c := range all {
-		if seen[c.ID] {
-			t.Fatalf("chunk id %q is duplicated across scopes; the id-keyed FTS sync would fold them", c.ID)
-		}
-		seen[c.ID] = true
-		if c.FilePath != "Seed/proj/main.go" && !strings.HasPrefix(c.FilePath, rootA+"/") && !strings.HasPrefix(c.FilePath, rootB+"/") {
-			t.Fatalf("worktree chunk file_path must be absolute inside its root: %q", c.FilePath)
-		}
-	}
-	if len(all) != len(seedBaseline)+len(seedA)+len(seedB) {
-		t.Fatalf("row count mismatch: got %d", len(all))
-	}
-
-	// Simulated cmd_sync: one shared SQLite keyed by chunk id — nothing folds.
+	all = append(all, chunksAllA...)
+	all = append(all, chunksAllB...)
 	wtBuildSharedFtsSQLite(t, sqlitePath, all)
 
-	// Cache reuse across the workspace scope without any embedder call.
+	// Cache reuse across the workspace scope without any embedder call: the
+	// batch lookup spans workspace:Seed (baseline table) plus this worktree's
+	// own dedicated scope.
 	got, err := wrapperA.LookupByContentHashes(ctx, []string{"hash-shared", "hash-b-0"})
 	if err != nil {
 		t.Fatalf("LookupByContentHashes: %v", err)
@@ -336,10 +354,9 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	}
 
 	// Recycling worktree A zeroes exactly its rows (marker included); the
-	// baseline and worktree B are untouched; the SQLite residue remains for
-	// the external sync job while the store-level gate reports no data.
-	// Deltas are taken around the recycle itself (the shared database also
-	// holds rows seeded by other tests).
+	// baseline and worktree B are untouched; the lexical file keeps A's rows
+	// until the mcp-serve syncer's next pass removes them (the store layer
+	// deliberately never touches the SQLite file).
 	baselineBefore, err := baseline.GetStats(ctx)
 	if err != nil {
 		t.Fatalf("baseline stats before recycle: %v", err)
@@ -375,7 +392,7 @@ func TestWTWorktreePostgresSharedFtsIsolation(t *testing.T) {
 	if bStatsAfter.TotalFiles != bStatsBefore.TotalFiles || bStatsAfter.TotalChunks != bStatsBefore.TotalChunks {
 		t.Fatalf("worktree B rows changed during recycle: before=%+v after=%+v", bStatsBefore, bStatsAfter)
 	}
-	if residue := wtCountFtsRowsByPrefix(t, sqlitePath, rootA+"/"); residue == 0 {
-		t.Fatal("the shared SQLite is expected to still hold recycled rows until the next external sync runs")
+	if residue := wtCountFtsRowsByPrefix(t, sqlitePath, rootA+"/"); residue != len(seedA) {
+		t.Fatalf("the lexical file is expected to keep A's rows until the syncer's next pass, got %d", residue)
 	}
 }

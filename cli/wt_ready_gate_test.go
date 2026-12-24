@@ -94,7 +94,7 @@ func TestWTWorktreeIndexAllPreservesReadyMarker(t *testing.T) {
 		t.Fatalf("marker must be stored under the prefixed key, docs: %v", inner.docs)
 	}
 
-	if err := reconcileWorktreeIndex(ctx, wrapper, root, emb, chunker, scanner); err != nil {
+	if _, err := reconcileWorktreeIndex(ctx, wrapper, root, emb, chunker, scanner); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
@@ -125,7 +125,7 @@ func TestWTWorktreeIndexAllPreservesReadyMarker(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "a.go")); err != nil {
 		t.Fatalf("remove a.go: %v", err)
 	}
-	if err := reconcileWorktreeIndex(ctx, wrapper, root, emb, chunker, scanner); err != nil {
+	if _, err := reconcileWorktreeIndex(ctx, wrapper, root, emb, chunker, scanner); err != nil {
 		t.Fatalf("reconcile after delete: %v", err)
 	}
 	if _, ok := inner.docs[rootSlash+"/a.go"]; ok {
@@ -151,7 +151,7 @@ func TestWTWorktreeReadyGateEmbedErrorAndSuccess(t *testing.T) {
 	scanner, chunker := wtTestScannerChunker(t, root)
 
 	failing := &wtFakeEmbedder{dims: 8, batchErr: errors.New("ollama unavailable")}
-	if err := reconcileWorktreeIndex(ctx, wrapper, root, failing, chunker, scanner); err != nil {
+	if _, err := reconcileWorktreeIndex(ctx, wrapper, root, failing, chunker, scanner); err != nil {
 		t.Fatalf("reconcile must not surface per-file embed errors: %v", err)
 	}
 	if _, ok := inner.docs[rootSlash+"/"+wtReadyMarkerRel]; ok {
@@ -162,8 +162,8 @@ func TestWTWorktreeReadyGateEmbedErrorAndSuccess(t *testing.T) {
 	}
 
 	healthy := &wtFakeEmbedder{dims: 8}
-	if err := reconcileWorktreeIndex(ctx, wrapper, root, healthy, chunker, scanner); err != nil {
-		t.Fatalf("reconcile with healthy embedder: %v", err)
+	if ready, err := reconcileWorktreeIndex(ctx, wrapper, root, healthy, chunker, scanner); err != nil || !ready {
+		t.Fatalf("reconcile with healthy embedder: ready=%v err=%v", ready, err)
 	}
 	marker, ok := inner.docs[rootSlash+"/"+wtReadyMarkerRel]
 	if !ok {

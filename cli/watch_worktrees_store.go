@@ -73,9 +73,9 @@ func (w *worktreePrefixStore) DeleteDocument(ctx context.Context, filePath strin
 }
 
 // ListDocuments returns only this worktree's rows, prefix-stripped and in
-// native separators so they match what the Scanner enumerates. The ready
-// marker is filtered out: otherwise the indexer's end-of-run diff-set would
-// treat the marker as a deleted file and remove it.
+// native separators so they match what the Scanner enumerates. The ready and
+// seeded markers are filtered out: otherwise the indexer's end-of-run
+// diff-set would treat them as deleted files and remove them.
 func (w *worktreePrefixStore) ListDocuments(ctx context.Context) ([]string, error) {
 	all, err := w.inner.ListDocuments(ctx)
 	if err != nil {
@@ -88,7 +88,7 @@ func (w *worktreePrefixStore) ListDocuments(ctx context.Context) ([]string, erro
 			continue
 		}
 		rel := strings.TrimPrefix(path, prefix)
-		if rel == wtReadyMarkerRel {
+		if rel == wtReadyMarkerRel || rel == wtSeededMarkerRel {
 			continue
 		}
 		out = append(out, filepath.FromSlash(rel))
@@ -187,23 +187,23 @@ func newEmbedErrorCounter(emb embedder.Embedder) wtErrorCountingEmbedder {
 }
 
 // reconcileWorktreeIndex runs one zero-watermark indexing round for a single
-// worktree: the stale ready marker is removed first, IndexAll reconciles
-// added/changed/deleted files, and the marker is rewritten only when the
-// round completed without any embedding error.
-func reconcileWorktreeIndex(ctx context.Context, wtStore store.VectorStore, rootPath string, emb embedder.Embedder, chunker *indexer.Chunker, scanner *indexer.Scanner) error {
-	if err := wtStore.DeleteDocument(ctx, wtReadyMarkerRel); err != nil {
-		return fmt.Errorf("failed to clear worktree ready marker: %w", err)
-	}
-
+// worktree: IndexAll reconciles added/changed/deleted files, and the ready
+// marker is (re)written only when the round completed without any embedding
+// error. The marker is deliberately NOT deleted up front — a steady
+// reconcile keeps it in place so queries keep answering from the existing
+// index while the round runs, and a failed round never downgrades an
+// already-ready worktree to "indexing". It reports whether the marker was
+// (re)written, i.e. whether the worktree is newly (or still) ready.
+func reconcileWorktreeIndex(ctx context.Context, wtStore store.VectorStore, rootPath string, emb embedder.Embedder, chunker *indexer.Chunker, scanner *indexer.Scanner) (bool, error) {
 	counting := newEmbedErrorCounter(emb)
 	idx := indexer.NewIndexer(rootPath, wtStore, counting, chunker, scanner, time.Time{})
 	if _, err := idx.IndexAllWithBatchProgress(ctx, nil, nil); err != nil {
-		return fmt.Errorf("failed to index worktree: %w", err)
+		return false, fmt.Errorf("failed to index worktree: %w", err)
 	}
 
 	if counting.errorCount() > 0 {
 		log.Printf("watch-worktrees: %d embedding error(s) for %s, ready marker withheld", counting.errorCount(), rootPath)
-		return nil
+		return false, nil
 	}
 
 	doc := store.Document{
@@ -213,7 +213,7 @@ func reconcileWorktreeIndex(ctx context.Context, wtStore store.VectorStore, root
 		ChunkIDs: []string{},
 	}
 	if err := wtStore.SaveDocument(ctx, doc); err != nil {
-		return fmt.Errorf("failed to write worktree ready marker: %w", err)
+		return false, fmt.Errorf("failed to write worktree ready marker: %w", err)
 	}
-	return nil
+	return true, nil
 }
