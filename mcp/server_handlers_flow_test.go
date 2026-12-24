@@ -363,11 +363,6 @@ func TestServerHelpers(t *testing.T) {
 	if !pathPrefixAllowedByProjectRoots("src/a.go", []string{filepath.Join(realRoot, "nope")}) {
 		t.Fatal("unverifiable roots must not reject")
 	}
-	// A root that exists and lacks the segment rejects.
-	if pathPrefixAllowedByProjectRoots("src/a.go", []string{realRoot, realRoot}) {
-		// both roots are the same verified root without... src exists here, so
-		// use a root that verifiably lacks the segment.
-	}
 	onlyDocs := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(onlyDocs, "docs"), 0o755); err != nil {
 		t.Fatalf("mkdir docs: %v", err)

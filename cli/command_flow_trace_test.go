@@ -45,8 +45,7 @@ func TestTraceCommandFlows(t *testing.T) {
 
 	// Graph traversal
 	traceJSON, traceCompact = false, false
-	out, err = captureFlowStdout(t, func() error { return runTraceGraph(&cobra.Command{}, []string{"flowHandler"}) })
-	if err != nil {
+	if _, err = captureFlowStdout(t, func() error { return runTraceGraph(&cobra.Command{}, []string{"flowHandler"}) }); err != nil {
 		t.Fatalf("trace graph: %v", err)
 	}
 
