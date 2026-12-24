@@ -240,7 +240,7 @@ func TestWTSSchedulingIdleSweepCadence(t *testing.T) {
 	if got := env.sweepCount(); got != 2 {
 		t.Fatalf("70 one-second rounds must trigger exactly 2 sweeps (window start + first 60s boundary), got %d", got)
 	}
-	wtWaitReconciled(t, env, 1) // H1: dispatch is async
+	wtWaitReconciledRoot(t, env, root) // H1: dispatch is async
 	if env.reconcileCount(root) < 1 {
 		t.Fatal("the active worktree must still reconcile during the window")
 	}

@@ -155,7 +155,7 @@ func TestWTSSchedulingDropsUnadoptableRows(t *testing.T) {
 
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background())
-	wtWaitReconciled(t, env, 1) // H1: dispatch is async (rootOk)
+	wtWaitReconciledRoot(t, env, rootOk) // H1: dispatch is async
 
 	if env.registryStates[rootMissing] != "" || env.registryStates[rootForeign] != "" {
 		t.Fatalf("unadoptable pending rows must be dropped, states=%v", env.registryStates)
@@ -186,9 +186,9 @@ func TestWTSLifecycleRearmRefreshesLastUsed(t *testing.T) {
 	env.lockHeld[taskDirFor(root)] = true // the task came back
 
 	w := wtNewTestWatcher(scanRoot, env)
-	w.round(context.Background()) // sighting 1
-	w.round(context.Background()) // adoption: re-arm + rebuild dispatched
-	wtWaitReconciled(t, env, 1)   // H1: dispatch is async
+	w.round(context.Background())      // sighting 1
+	w.round(context.Background())      // adoption: re-arm + rebuild dispatched
+	wtWaitReconciledRoot(t, env, root) // H1: dispatch is async
 
 	if env.rearmed(root) != 1 {
 		t.Fatalf("the adoption of a task-reactivated recycled scope must re-arm it, rearms=%d", env.rearmed(root))

@@ -285,6 +285,26 @@ func wtWaitReconciled(t *testing.T, env *wtFakeEnv, n int) []string {
 	return got
 }
 
+// wtWaitReconciledRoot waits until the named root is dispatched, absorbing
+// any other roots' signals that arrive first (channel sync, no timing
+// guesses), and returns those other roots in arrival order.
+func wtWaitReconciledRoot(t *testing.T, env *wtFakeEnv, root string) []string {
+	t.Helper()
+	var others []string
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case got := <-env.reconciledCh:
+			if got == root {
+				return others
+			}
+			others = append(others, got)
+		case <-deadline:
+			t.Fatalf("timed out waiting for dispatch of %s, others=%v", root, others)
+		}
+	}
+}
+
 func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 	return &wtWatcher{
 		scanRoot:          scanRoot,
@@ -394,7 +414,9 @@ func TestWTWorktreeDiscoveryLifecycleAndTracking(t *testing.T) {
 	}
 	env.now = env.now.Add(6 * time.Minute) // past the idle interval
 	w.round(context.Background())
-	wtWaitReconciled(t, env, 1) // H1: dispatch is async
+	// rootB is also due here (its active cadence elapsed); wait for rootA
+	// specifically, absorbing rootB's signal.
+	wtWaitReconciledRoot(t, env, rootA)
 	if env.reconcileCount(rootA) != before+1 {
 		t.Fatalf("an idle tracked worktree must reconcile at the idle cadence, count=%d", env.reconcileCount(rootA))
 	}
@@ -574,7 +596,7 @@ func TestWTSLifecycleRecycledScopeRebuildsOnUse(t *testing.T) {
 
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background())
-	wtWaitReconciled(t, env, 1) // H1: dispatch is async
+	wtWaitReconciledRoot(t, env, rootQueried) // H1: dispatch is async
 
 	if !w.isTracked(rootQueried) || env.reconcileCount(rootQueried) != 1 {
 		t.Fatal("a pending (recycled-then-queried) scope must be adopted and rebuilt")
