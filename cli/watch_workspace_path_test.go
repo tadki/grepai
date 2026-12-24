@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,6 +16,9 @@ import (
 // behind a non-searchable parent, i.e. EACCES) proves the old
 // os.IsNotExist-only guard could let stat failures through silently.
 func TestWorkspaceWatchSelectedPathFail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod-based unreadable-directory setup is POSIX-only; windows traversal is not blocked by mode bits")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("permission-based counterexample is ineffective for root")
 	}

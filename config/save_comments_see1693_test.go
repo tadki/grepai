@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -584,6 +585,9 @@ func TestSee1693ConfigSaveCorruptExistingFailsLoud(t *testing.T) {
 // TestSee1693ConfigSaveUnreadableExistingFailsLoud pins the read guard: an
 // existing config that cannot be read must abort the save.
 func TestSee1693ConfigSaveUnreadableExistingFailsLoud(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod-based unreadable-file simulation is POSIX-only; windows fails at the write-open stage instead")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("permission-based counterexample is ineffective for root")
 	}
