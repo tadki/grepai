@@ -53,9 +53,9 @@ func (r *WorktreeRegistry) Close() error {
 func (r *WorktreeRegistry) Get(ctx context.Context, projectID string) (*WorktreeRegistryEntry, error) {
 	var e WorktreeRegistryEntry
 	err := r.pool.QueryRow(ctx,
-		fmt.Sprintf(`SELECT project_id, state, last_used_at, updated_at FROM %s WHERE project_id = $1`, WorktreeRegistryTable),
+		fmt.Sprintf(`SELECT project_id, state, last_used_at, updated_at, chunk_version FROM %s WHERE project_id = $1`, WorktreeRegistryTable),
 		projectID,
-	).Scan(&e.ProjectID, &e.State, &e.LastUsedAt, &e.UpdatedAt)
+	).Scan(&e.ProjectID, &e.State, &e.LastUsedAt, &e.UpdatedAt, &e.ChunkVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -63,6 +63,29 @@ func (r *WorktreeRegistry) Get(ctx context.Context, projectID string) (*Worktree
 		return nil, fmt.Errorf("failed to read worktree registry entry for %q: %w", projectID, err)
 	}
 	return &e, nil
+}
+
+// Versions returns every scope's chunk version — the lexical syncer's whole
+// per-second digest reads this small table instead of the chunk heap.
+func (r *WorktreeRegistry) Versions(ctx context.Context) (map[string]int64, error) {
+	rows, err := r.pool.Query(ctx,
+		fmt.Sprintf(`SELECT project_id, chunk_version FROM %s`, WorktreeRegistryTable),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read worktree chunk versions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var id string
+		var version int64
+		if err := rows.Scan(&id, &version); err != nil {
+			return nil, fmt.Errorf("failed to scan worktree chunk version: %w", err)
+		}
+		out[id] = version
+	}
+	return out, rows.Err()
 }
 
 // State returns a scope's lifecycle state, or "" when the scope has no row.
@@ -140,6 +163,37 @@ func (r *WorktreeRegistry) SetState(ctx context.Context, projectID, state string
 	return nil
 }
 
+// Rearm flips a recycled scope back to pending AND refreshes last_used_at in
+// one statement: every re-arm path must count as a use, otherwise the idle
+// sweep would re-recycle a scope seconds after it started rebuilding
+// (§SEE-1808 R1 MEDIUM-1b).
+func (r *WorktreeRegistry) Rearm(ctx context.Context, projectID string, now time.Time) error {
+	_, err := r.pool.Exec(ctx,
+		fmt.Sprintf(`UPDATE %s SET state = $2, last_used_at = $3, updated_at = $3 WHERE project_id = $1`, WorktreeRegistryTable),
+		projectID, WorktreeStatePending, now,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to rearm worktree registry entry for %q: %w", projectID, err)
+	}
+	return nil
+}
+
+// TouchAll refreshes last_used_at for a set of scopes in one statement — the
+// watcher-side per-round use signal without one round-trip per scope.
+func (r *WorktreeRegistry) TouchAll(ctx context.Context, projectIDs []string, now time.Time) error {
+	if len(projectIDs) == 0 {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx,
+		fmt.Sprintf(`UPDATE %s SET last_used_at = $1, updated_at = $1 WHERE project_id = ANY($2)`, WorktreeRegistryTable),
+		now, projectIDs,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to touch worktree registry entries: %w", err)
+	}
+	return nil
+}
+
 // Delete removes a scope's registry row (directory-confirmed-vanished recycle).
 func (r *WorktreeRegistry) Delete(ctx context.Context, projectID string) error {
 	_, err := r.pool.Exec(ctx,
@@ -179,8 +233,9 @@ func (r *WorktreeRegistry) IdleProjects(ctx context.Context, idleTTL time.Durati
 
 // WorktreeRegistryEntry is one row of the lifecycle registry.
 type WorktreeRegistryEntry struct {
-	ProjectID  string
-	State      string
-	LastUsedAt time.Time
-	UpdatedAt  time.Time
+	ProjectID    string
+	State        string
+	LastUsedAt   time.Time
+	UpdatedAt    time.Time
+	ChunkVersion int64
 }

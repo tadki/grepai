@@ -129,7 +129,6 @@ type wtSeedReconcileFixture struct {
 func wtNewSeedReconcileFixture(t *testing.T, ctx context.Context, dsn string) *wtSeedReconcileFixture {
 	t.Helper()
 	dims := 3
-	const ns = "wt-seed-reconcile-namespace"
 	const origin = "https://github.com/tadki/dev-forge.git"
 
 	base := t.TempDir()
@@ -492,4 +491,81 @@ func TestWTSLifecycleIdleTTLRecyclesRegardlessOfDir(t *testing.T) {
 	if stateFresh != "ready" {
 		t.Fatalf("the recently used scope must stay ready, state=%q", stateFresh)
 	}
+}
+
+// TestWTSLifecycleRearmRefreshesLastUsed covers the R1 MEDIUM-1b wiring end
+// to end: reconciling a recycled scope re-arms it with a fresh last_used_at,
+// so after the rebuild the 24-hour sweep keeps it instead of re-recycling it
+// within the minute (which is what a re-arm without a last-used refresh
+// would do).
+func TestWTSLifecycleRearmRefreshesLastUsed(t *testing.T) {
+	dsn := wtTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	fx := wtNewSeedReconcileFixture(t, ctx, dsn)
+	ns := fx.ws.Embedder.CacheNamespace()
+
+	// The sweep already recycled this scope long ago.
+	st, err := store.NewWorktreePostgresStore(ctx, dsn, fx.rootSlash, 3, ns)
+	if err != nil {
+		t.Fatalf("worktree store: %v", err)
+	}
+	old := time.Now().Add(-25 * time.Hour)
+	if err := st.Registry().EnsureEntry(ctx, fx.rootSlash, old); err != nil {
+		t.Fatalf("EnsureEntry: %v", err)
+	}
+	if err := st.Registry().SetState(ctx, fx.rootSlash, "recycled", old); err != nil {
+		t.Fatalf("SetState recycled: %v", err)
+	}
+	if err := st.Registry().Touch(ctx, fx.rootSlash, old); err != nil {
+		t.Fatalf("backdate last_used: %v", err)
+	}
+	_ = st.Close()
+
+	runner := &wtIndexRunner{ws: fx.ws, origins: newWTOriginResolver(fx.ws), idleTTL: 24 * time.Hour}
+	if err := runner.reconcile(ctx, fx.rootSlash); err != nil {
+		t.Fatalf("reconcile of a recycled scope: %v", err)
+	}
+
+	// The rebuild must have completed as ready with a fresh last_used_at.
+	st2, err := store.NewWorktreePostgresStore(ctx, dsn, fx.rootSlash, 3, ns)
+	if err != nil {
+		t.Fatalf("reopen worktree store: %v", err)
+	}
+	defer st2.Close()
+	entry, err := st2.Registry().Get(ctx, fx.rootSlash)
+	if err != nil || entry == nil {
+		t.Fatalf("registry entry after rebuild: entry=%v err=%v", entry, err)
+	}
+	if entry.State != "ready" {
+		t.Fatalf("the rebuilt scope must be ready, got %q", entry.State)
+	}
+	if time.Since(entry.LastUsedAt) > 5*time.Minute {
+		t.Fatalf("the re-arm/rebuild must refresh last_used_at to now, got %v", entry.LastUsedAt)
+	}
+
+	// The sweep must keep the freshly used scope: state and data survive.
+	if err := runner.idleSweep(ctx); err != nil {
+		t.Fatalf("idleSweep: %v", err)
+	}
+	entryAfter, err := st2.Registry().Get(ctx, fx.rootSlash)
+	if err != nil || entryAfter == nil {
+		t.Fatalf("registry entry after sweep: entry=%v err=%v", entryAfter, err)
+	}
+	if entryAfter.State != "ready" {
+		t.Fatalf("the freshly rebuilt scope must survive the sweep, got %q", entryAfter.State)
+	}
+	stats, err := st2.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("stats after sweep: %v", err)
+	}
+	if stats.TotalChunks == 0 || stats.TotalFiles == 0 {
+		t.Fatalf("the freshly rebuilt scope's data must survive the sweep: %+v", stats)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = st2.DeleteProjectData(cctx, fx.rootSlash)
+	})
 }

@@ -58,6 +58,10 @@ func TestWTSSchedulingNewWorktreeFirst(t *testing.T) {
 	env.allowed["github.com/tadki/dev-forge"] = true
 	env.withData[rootReady1] = true
 	env.withData[rootReady2] = true
+	// Under the registry-driven adoption rule the established scopes answer
+	// "holds data" through their ready state, not through a store probe.
+	env.registryStates[rootReady1] = "ready"
+	env.registryStates[rootReady2] = "ready"
 	env.lockHeld[taskDirFor(rootNew)] = true
 
 	w := wtNewTestWatcher(scanRoot, env)
@@ -110,7 +114,11 @@ func TestWTSSchedulingNewWorktreeFirst(t *testing.T) {
 		envB.withData[r] = true
 	}
 	envB.allowed["github.com/tadki/dev-forge"] = true
-	envB.registryStates = map[string]string{rootPending: "pending"}
+	envB.registryStates = map[string]string{
+		rootPending: "pending",
+		rootReadyB:  "ready",
+		rootReadyB2: "ready",
+	}
 
 	wB := wtNewTestWatcher(scanRootB, envB)
 	wB.round(context.Background()) // all three adopted (inactive, with data)

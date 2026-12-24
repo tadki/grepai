@@ -24,9 +24,12 @@ type wtFakeEnv struct {
 	allowed    map[string]bool   // normalized origins that may be indexed
 	withData   map[string]bool
 
-	registryStates map[string]string // root -> lifecycle state (nil = no registry)
-	touches        []string
-	sweeps         int
+	registryStates    map[string]string // root -> lifecycle state (nil = no registry)
+	statesUnavailable bool              // simulate a broken registry (probe fallback)
+	probes            int               // hasProjectData invocations
+	touches           []string
+	touchCalls        int
+	sweeps            int
 
 	// appendGates optionally block a reconcile right after its dispatch is
 	// recorded, so tests can observe which roots took the dispatch slots.
@@ -41,14 +44,15 @@ type wtFakeEnv struct {
 
 func newWTFakeEnv() *wtFakeEnv {
 	return &wtFakeEnv{
-		dirs:       map[string]bool{},
-		lockHeld:   map[string]bool{},
-		daemonLive: map[string]bool{},
-		origins:    map[string]string{},
-		allowed:    map[string]bool{},
-		withData:   map[string]bool{},
-		statErr:    map[string]error{},
-		now:        time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC),
+		dirs:           map[string]bool{},
+		lockHeld:       map[string]bool{},
+		daemonLive:     map[string]bool{},
+		origins:        map[string]string{},
+		allowed:        map[string]bool{},
+		withData:       map[string]bool{},
+		registryStates: map[string]string{},
+		statErr:        map[string]error{},
+		now:            time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC),
 	}
 }
 
@@ -83,7 +87,16 @@ func (e *wtFakeEnv) allowedOriginsFn() map[string]bool {
 }
 
 func (e *wtFakeEnv) hasProjectDataFn(rootSlash string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.probes++
 	return e.withData[rootSlash], nil
+}
+
+func (e *wtFakeEnv) probeCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.probes
 }
 
 func (e *wtFakeEnv) sleepFn(_ context.Context, d time.Duration) error {
@@ -129,20 +142,24 @@ func (e *wtFakeEnv) candidatesFn() []string {
 	return roots
 }
 
-func (e *wtFakeEnv) registryStatesFn() map[string]string {
+func (e *wtFakeEnv) registryStatesFn() (map[string]string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.statesUnavailable {
+		return nil, false
+	}
 	out := make(map[string]string, len(e.registryStates))
 	for k, v := range e.registryStates {
 		out[k] = v
 	}
-	return out
+	return out, true
 }
 
-func (e *wtFakeEnv) touchFn(rootSlash string) error {
+func (e *wtFakeEnv) touchFn(roots []string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.touches = append(e.touches, rootSlash)
+	e.touchCalls++
+	e.touches = append(e.touches, roots...)
 	return nil
 }
 
@@ -213,6 +230,7 @@ func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 		discoveryRounds:   2,
 		idleSweepInterval: 60 * time.Second,
 		idleTTL:           24 * time.Hour,
+		touchInterval:     60 * time.Second,
 		env: wtEnv{
 			statFunc:           env.stat,
 			lockHeldFunc:       env.lockHeldFn,

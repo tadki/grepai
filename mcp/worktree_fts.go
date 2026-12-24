@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yoanbernabeu/grepai/store"
 
 	_ "modernc.org/sqlite" // pure-Go sqlite driver (FTS5 enabled)
 )
@@ -52,8 +53,7 @@ type worktreeFTSSyncer struct {
 }
 
 type wtFTSDigest struct {
-	chunkCount   int64
-	maxUpdatedAt string // Postgres timestamp ::text rendering; equality is the change signal
+	version int64 // registry chunk_version; the sole change signal (small-table read)
 }
 
 func newWorktreeFTSSyncer(dsn, dbPath string) *worktreeFTSSyncer {
@@ -94,7 +94,7 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 		wtChunksFtsDDL,
 		`CREATE TABLE IF NOT EXISTS wt_fts_meta (chunk_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, rowid INTEGER NOT NULL, sha TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_wt_fts_meta_project ON wt_fts_meta(project_id)`,
-		`CREATE TABLE IF NOT EXISTS wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_count INTEGER NOT NULL, max_updated_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			db.Close()
@@ -122,7 +122,7 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 // loadDigestLocked reads the persisted per-scope digest so a restarted
 // process skips unchanged scopes instead of resyncing everything.
 func (s *worktreeFTSSyncer) loadDigestLocked(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT project_id, chunk_count, max_updated_at FROM wt_sync_digest`)
+	rows, err := s.db.QueryContext(ctx, `SELECT project_id, chunk_version FROM wt_sync_digest`)
 	if err != nil {
 		return fmt.Errorf("failed to load lexical sync digest: %w", err)
 	}
@@ -131,7 +131,7 @@ func (s *worktreeFTSSyncer) loadDigestLocked(ctx context.Context) error {
 	for rows.Next() {
 		var projectID string
 		var d wtFTSDigest
-		if err := rows.Scan(&projectID, &d.chunkCount, &d.maxUpdatedAt); err != nil {
+		if err := rows.Scan(&projectID, &d.version); err != nil {
 			return fmt.Errorf("failed to scan lexical sync digest: %w", err)
 		}
 		digest[projectID] = d
@@ -199,8 +199,12 @@ func (s *worktreeFTSSyncer) close() error {
 	return nil
 }
 
-// syncOnce runs one reconcile pass: the digest query decides which scopes
-// changed; unchanged scopes cost nothing beyond the single grouped query.
+// syncOnce runs one reconcile pass. The change signal is the per-scope
+// chunk_version kept in the small registry table (bumped by every chunk
+// write) — the per-second digest therefore never reads the chunk heap
+// (§SEE-1808 R1 MEDIUM-3). A failing scope is logged and skipped so one bad
+// scope cannot stall the others (R1 LOW); its digest is not recorded, so the
+// next pass retries it.
 func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -209,36 +213,35 @@ func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT project_id, COUNT(*), COALESCE(MAX(updated_at)::text, '') FROM grepai_worktree_chunks GROUP BY project_id`)
+		fmt.Sprintf(`SELECT project_id, chunk_version FROM %s`, store.WorktreeRegistryTable))
 	if err != nil {
-		return fmt.Errorf("failed to read worktree chunk digest: %w", err)
+		return fmt.Errorf("failed to read worktree chunk version digest: %w", err)
 	}
 	current := map[string]wtFTSDigest{}
 	for rows.Next() {
 		var projectID string
 		var d wtFTSDigest
-		var maxUpd string
-		if err := rows.Scan(&projectID, &d.chunkCount, &maxUpd); err != nil {
+		if err := rows.Scan(&projectID, &d.version); err != nil {
 			rows.Close()
-			return fmt.Errorf("failed to scan worktree chunk digest: %w", err)
+			return fmt.Errorf("failed to scan worktree chunk version digest: %w", err)
 		}
-		d.maxUpdatedAt = maxUpd
 		current[projectID] = d
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("failed to iterate worktree chunk digest: %w", err)
+		return fmt.Errorf("failed to iterate worktree chunk version digest: %w", err)
 	}
 
-	// Scopes that vanished from Postgres lose their lexical rows.
+	// Scopes that vanished from the registry lose their lexical rows.
 	for projectID := range s.digest {
 		if _, alive := current[projectID]; !alive {
 			if err := s.removeScopeLocked(ctx, projectID); err != nil {
-				return err
+				log.Printf("worktree lexical sync: cleanup of vanished scope %q failed: %v", projectID, err)
+				continue
 			}
 			delete(s.digest, projectID)
 			if _, err := s.db.ExecContext(ctx, `DELETE FROM wt_sync_digest WHERE project_id = ?`, projectID); err != nil {
-				return fmt.Errorf("failed to clear digest row for %q: %w", projectID, err)
+				log.Printf("worktree lexical sync: clearing digest row for %q failed: %v", projectID, err)
 			}
 		}
 	}
@@ -249,14 +252,17 @@ func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
 			continue
 		}
 		if err := s.syncScopeLocked(ctx, projectID); err != nil {
-			return err
+			// Record nothing for this scope: the next pass retries it, and
+			// the other scopes keep syncing.
+			log.Printf("worktree lexical sync: scope %q failed, will retry: %v", projectID, err)
+			continue
 		}
 		s.digest[projectID] = d
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO wt_sync_digest (project_id, chunk_count, max_updated_at) VALUES (?, ?, ?)
-			 ON CONFLICT(project_id) DO UPDATE SET chunk_count = excluded.chunk_count, max_updated_at = excluded.max_updated_at`,
-			projectID, d.chunkCount, d.maxUpdatedAt); err != nil {
-			return fmt.Errorf("failed to persist digest for %q: %w", projectID, err)
+			`INSERT INTO wt_sync_digest (project_id, chunk_version) VALUES (?, ?)
+			 ON CONFLICT(project_id) DO UPDATE SET chunk_version = excluded.chunk_version`,
+			projectID, d.version); err != nil {
+			log.Printf("worktree lexical sync: persisting digest for %q failed: %v", projectID, err)
 		}
 	}
 	return nil

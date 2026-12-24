@@ -222,7 +222,10 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 			return mcp.NewToolResultError(fmt.Sprintf("failed to register worktree: %v", err)), nil
 		}
 	case store.WorktreeStateRecycled:
-		if err := st.Registry().SetState(ctx, rootSlash, store.WorktreeStatePending, now); err != nil {
+		// Re-arm counts as a use: flip to pending AND refresh last_used_at so
+		// the idle sweep cannot re-recycle the scope seconds after it started
+		// rebuilding (§SEE-1808 R1 MEDIUM-1b).
+		if err := st.Registry().Rearm(ctx, rootSlash, now); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("failed to re-arm worktree: %v", err)), nil
 		}
 	default:
@@ -252,8 +255,10 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 	// The lexical leg reads the shared worktree lexical file, not the
 	// baseline seed_fts.sqlite: one in-memory config copy re-points the fts5
 	// path (§SEE-1808 D4/D6). The embedded syncer that maintains the file is
-	// started lazily on this first query; if it cannot start the lexical leg
-	// degrades on the search layer instead of failing the query here.
+	// started lazily on this first query; when it cannot come up (or the file
+	// is still missing) this request serves dense-only results instead of
+	// failing the query — the baseline path and search-layer semantics stay
+	// untouched (§SEE-1808 R1 MEDIUM-2).
 	sc := ws.EffectiveSearchConfig()
 	if sc.Hybrid.Enabled && sc.Hybrid.Backend == config.HybridBackendFTS5 && sc.Hybrid.SqlitePath != "" {
 		wtFtsPath := wtFTSPathFor(sc.Hybrid.SqlitePath)
@@ -262,7 +267,12 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 				log.Printf("worktree lexical syncer unavailable for %s: %v", rootSlash, syncErr)
 			}
 		}
-		sc.Hybrid.SqlitePath = wtFtsPath
+		if _, statErr := os.Stat(wtFtsPath); statErr != nil {
+			log.Printf("worktree %s: lexical file unavailable (%v), serving dense-only for this request", rootSlash, statErr)
+			sc.Hybrid.Enabled = false
+		} else {
+			sc.Hybrid.SqlitePath = wtFtsPath
+		}
 	}
 
 	emb, err := s.createWorkspaceEmbedder(ws)
