@@ -208,6 +208,8 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 			recycleFunc:        runner.recycle,
 			registryStatesFunc: runner.registryStates,
 			touchFunc:          runner.touch,
+			rearmFunc:          runner.rearm,
+			registryDeleteFunc: runner.registryDelete,
 			idleSweepFunc:      runner.idleSweep,
 			candidatesFunc: func() []string {
 				return discoverWorktreeRoots(scanRootFlag)

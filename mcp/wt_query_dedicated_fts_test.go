@@ -162,6 +162,31 @@ func TestWTSFTSWALAndSchema(t *testing.T) {
 	if !strings.EqualFold(mode, "wal") {
 		t.Fatalf("worktrees_fts.sqlite must be WAL, journal_mode=%q", mode)
 	}
+	_ = db.Close()
+
+	// LOW-4: a file carrying the pre-R1 wt_sync_digest shape must open
+	// cleanly — the syncer rebuilds the bookkeeping table instead of failing
+	// forever on the schema mismatch.
+	oldShape := filepath.Join(t.TempDir(), "old_digest.sqlite")
+	odb, err := sql.Open("sqlite", oldShape)
+	if err != nil {
+		t.Fatalf("open old-shape sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		wtChunksFtsDDL,
+		`CREATE TABLE wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_count INTEGER NOT NULL, max_updated_at TEXT NOT NULL)`,
+	} {
+		if _, err := odb.Exec(stmt); err != nil {
+			t.Fatalf("build old-shape file: %v", err)
+		}
+	}
+	_ = odb.Close()
+
+	sOld := newWorktreeFTSSyncer(dsn, oldShape)
+	if err := sOld.open(ctx); err != nil {
+		t.Fatalf("a pre-R1 lexical file must open with a rebuilt digest table: %v", err)
+	}
+	_ = sOld.close()
 
 	// The syncer's own connection sees the same schema; a row inserted through
 	// it is immediately visible through a second connection.

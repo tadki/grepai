@@ -29,7 +29,10 @@ type wtFakeEnv struct {
 	probes            int               // hasProjectData invocations
 	touches           []string
 	touchCalls        int
+	rearms            []string
+	deletes           []string
 	sweeps            int
+	sweepHook         func() // optional in-sweep behavior (test hook)
 
 	// appendGates optionally block a reconcile right after its dispatch is
 	// recorded, so tests can observe which roots took the dispatch slots.
@@ -163,10 +166,41 @@ func (e *wtFakeEnv) touchFn(roots []string) error {
 	return nil
 }
 
-func (e *wtFakeEnv) idleSweepFn(_ context.Context) error {
+func (e *wtFakeEnv) rearmFn(rootSlash string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.rearms = append(e.rearms, rootSlash)
+	return nil
+}
+
+func (e *wtFakeEnv) registryDeleteFn(rootSlash string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.deletes = append(e.deletes, rootSlash)
+	delete(e.registryStates, rootSlash)
+	return nil
+}
+
+func (e *wtFakeEnv) rearmed(root string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, r := range e.rearms {
+		if r == root {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *wtFakeEnv) idleSweepFn(_ context.Context) error {
+	e.mu.Lock()
 	e.sweeps++
+	hook := e.sweepHook
+	e.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return nil
 }
 
@@ -245,6 +279,8 @@ func wtNewTestWatcher(scanRoot string, env *wtFakeEnv) *wtWatcher {
 			candidatesFunc:     env.candidatesFn,
 			registryStatesFunc: env.registryStatesFn,
 			touchFunc:          env.touchFn,
+			rearmFunc:          env.rearmFn,
+			registryDeleteFunc: env.registryDeleteFn,
 			idleSweepFunc:      env.idleSweepFn,
 		},
 		tracked:   map[string]*wtTrackState{},
