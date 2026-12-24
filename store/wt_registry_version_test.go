@@ -76,8 +76,12 @@ func TestWTSRegistryVersionTracksChunkWrites(t *testing.T) {
 	}
 
 	// The idle recycle bumps inside its transaction: the lexical syncer's
-	// digest must see the change even though the registry row survives.
-	if err := st.RecycleIdleProject(ctx, root, time.Now()); err != nil {
+	// digest must see the change even though the registry row survives. The
+	// scope must first look idle again — the recycle refuses fresh scopes.
+	if err := st.Registry().Touch(ctx, root, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("backdate last_used: %v", err)
+	}
+	if err := st.RecycleIdleProject(ctx, root, time.Now().Add(-24*time.Hour), time.Now()); err != nil {
 		t.Fatalf("RecycleIdleProject: %v", err)
 	}
 	if got := version(t); got != v1+3 {

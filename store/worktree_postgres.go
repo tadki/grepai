@@ -607,8 +607,11 @@ func (s *WorktreePostgresStore) DeleteProjectData(ctx context.Context, projectID
 // RecycleIdleProject implements the 24-hour idle-TTL recycle: it clears the
 // scope's data rows and flips its registry row to recycled inside one
 // transaction, keeping the row (unlike DeleteProjectData) so a later query or
-// task reactivation can rebuild the scope.
-func (s *WorktreePostgresStore) RecycleIdleProject(ctx context.Context, projectID string, now time.Time) error {
+// task reactivation can rebuild the scope. The recycle only fires when the
+// scope is still pending/ready AND its last_used_at is still older than
+// expiry — a query that re-armed the scope between the sweep's listing and
+// this statement wins, and the scope is left untouched (§SEE-1808 R2 LOW-5).
+func (s *WorktreePostgresStore) RecycleIdleProject(ctx context.Context, projectID string, expiry, now time.Time) error {
 	if projectID == "" {
 		return fmt.Errorf("refusing to recycle project data: project id is empty")
 	}
@@ -622,17 +625,24 @@ func (s *WorktreePostgresStore) RecycleIdleProject(ctx context.Context, projectI
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
 
+	mark, err := tx.Exec(ctx,
+		fmt.Sprintf(`UPDATE %s SET state = $2, updated_at = $3, chunk_version = chunk_version + 1
+		WHERE project_id = $1 AND state IN ($4, $5) AND last_used_at < $6`, WorktreeRegistryTable),
+		projectID, WorktreeStateRecycled, now, WorktreeStatePending, WorktreeStateReady, expiry,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to mark project %q recycled: %w", projectID, err)
+	}
+	if mark.RowsAffected() == 0 {
+		// The scope was re-armed (or already recycled) since the sweep listed
+		// it: nothing to recycle.
+		return nil
+	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE project_id = $1`, WorktreeChunksTable), projectID); err != nil {
 		return fmt.Errorf("failed to recycle project chunks for %q: %w", projectID, err)
 	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE project_id = $1`, WorktreeDocumentsTable), projectID); err != nil {
 		return fmt.Errorf("failed to recycle project documents for %q: %w", projectID, err)
-	}
-	if _, err := tx.Exec(ctx,
-		fmt.Sprintf(`UPDATE %s SET state = $2, updated_at = $3, chunk_version = chunk_version + 1 WHERE project_id = $1`, WorktreeRegistryTable),
-		projectID, WorktreeStateRecycled, now,
-	); err != nil {
-		return fmt.Errorf("failed to mark project %q recycled: %w", projectID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit idle recycle for %q: %w", projectID, err)

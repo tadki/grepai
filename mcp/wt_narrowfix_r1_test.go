@@ -240,8 +240,11 @@ func TestWTSFTSDigestAvoidsChunkHeapScan(t *testing.T) {
 	}
 
 	// The recycle's version bump (inside its transaction) still drives the
-	// lexical cleanup on the next pass.
-	if err := st.RecycleIdleProject(ctx, root, time.Now()); err != nil {
+	// lexical cleanup on the next pass; the scope must look idle again first.
+	if err := st.Registry().Touch(ctx, root, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("backdate last_used: %v", err)
+	}
+	if err := st.RecycleIdleProject(ctx, root, time.Now().Add(-24*time.Hour), time.Now()); err != nil {
 		t.Fatalf("RecycleIdleProject: %v", err)
 	}
 	if err := s.syncOnce(ctx); err != nil {

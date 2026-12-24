@@ -102,6 +102,47 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 		}
 	}
 
+	// R1 reshaped wt_sync_digest; a file written before that would fail every
+	// digest query. Detect the old shape and rebuild the bookkeeping table —
+	// losing only the skip-unchanged optimization for one pass, never any
+	// lexical data (§SEE-1808 R2 LOW-4).
+	infoRows, err := db.QueryContext(ctx, `PRAGMA table_info(wt_sync_digest)`)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("failed to inspect wt_sync_digest in %s: %w", s.dbPath, err)
+	}
+	hasVersion := false
+	for infoRows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := infoRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			infoRows.Close()
+			db.Close()
+			return fmt.Errorf("failed to scan wt_sync_digest schema in %s: %w", s.dbPath, err)
+		}
+		if name == "chunk_version" {
+			hasVersion = true
+		}
+	}
+	infoRows.Close()
+	if err := infoRows.Err(); err != nil {
+		db.Close()
+		return fmt.Errorf("failed to iterate wt_sync_digest schema in %s: %w", s.dbPath, err)
+	}
+	if !hasVersion {
+		if _, err := db.ExecContext(ctx, `DROP TABLE wt_sync_digest`); err != nil {
+			db.Close()
+			return fmt.Errorf("failed to drop outdated wt_sync_digest in %s: %w", s.dbPath, err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`); err != nil {
+			db.Close()
+			return fmt.Errorf("failed to rebuild wt_sync_digest in %s: %w", s.dbPath, err)
+		}
+		log.Printf("worktree lexical file %s: rebuilt wt_sync_digest from the pre-R1 shape", s.dbPath)
+	}
+
 	pool, err := pgxpool.New(ctx, s.dsn)
 	if err != nil {
 		db.Close()

@@ -38,6 +38,8 @@ type wtEnv struct {
 	candidatesFunc     func() []string
 	registryStatesFunc func() (map[string]string, bool)
 	touchFunc          func(roots []string) error
+	rearmFunc          func(rootSlash string) error
+	registryDeleteFunc func(rootSlash string) error
 	idleSweepFunc      func(ctx context.Context) error
 }
 
@@ -103,6 +105,18 @@ func registryHasData(states map[string]string, root string) bool {
 	return state == store.WorktreeStatePending || state == store.WorktreeStateReady
 }
 
+// untrackRecycledLocked drops tracked scopes whose registry state is
+// recycled — the sweep (or an earlier round) took their data, and only a
+// real use brings them back.
+func (w *wtWatcher) untrackRecycledLocked(states map[string]string) {
+	for root := range w.tracked {
+		if states[root] == store.WorktreeStateRecycled {
+			delete(w.tracked, root)
+			log.Printf("watch-worktrees: %s is recycled, dropping from tracking until reused", root)
+		}
+	}
+}
+
 // round runs one scan cycle over the union of discovered candidates and
 // currently tracked roots: it refreshes last-used for active tasks, runs the
 // 24-hour idle sweep at its bounded cadence, drops recycled scopes from
@@ -147,12 +161,7 @@ func (w *wtWatcher) round(ctx context.Context) {
 	// tracking so the reconcile cadence cannot silently rebuild it forever
 	// (§SEE-1808 R1 MEDIUM-1a).
 	if statesOK {
-		for root := range w.tracked {
-			if registryStates[root] == store.WorktreeStateRecycled {
-				delete(w.tracked, root)
-				log.Printf("watch-worktrees: %s is recycled, dropping from tracking until reused", root)
-			}
-		}
+		w.untrackRecycledLocked(registryStates)
 	}
 
 	// A worktree whose owning task is still active is "in use": refresh its
@@ -179,6 +188,39 @@ func (w *wtWatcher) round(ctx context.Context) {
 		w.lastIdleSweep = now
 		if err := w.env.idleSweepFunc(ctx); err != nil {
 			log.Printf("watch-worktrees: idle sweep failed: %v", err)
+		}
+		// The sweep may have recycled scopes during this very round; re-read
+		// the registry so a due-but-now-recycled scope is untracked and never
+		// dispatched into a rebuild (§SEE-1808 R2 MEDIUM-4).
+		if freshStates, ok := w.env.registryStatesFunc(); ok {
+			registryStates = freshStates
+			w.untrackRecycledLocked(registryStates)
+		}
+	}
+
+	// Query-created pending rows for scopes the watcher can never adopt
+	// (directory missing, origin not allowed) would make every later query
+	// answer "worktree_indexing" forever — drop them so those queries return
+	// to worktree_not_indexed_or_recycled (§SEE-1808 R2 LOW-3).
+	if statesOK && w.env.registryDeleteFunc != nil {
+		for root, state := range registryStates {
+			if state != store.WorktreeStatePending {
+				continue
+			}
+			drop := false
+			if _, err := w.env.statFunc(root); err != nil {
+				drop = true
+			} else if origin, err := w.env.originOfFunc(root); err != nil || origin == "" || !allowed[origin] {
+				drop = true
+			}
+			if drop {
+				if err := w.env.registryDeleteFunc(root); err != nil {
+					log.Printf("watch-worktrees: dropping unadoptable registry row for %s failed: %v", root, err)
+					continue
+				}
+				delete(registryStates, root)
+				log.Printf("watch-worktrees: dropped unadoptable pending row for %s", root)
+			}
 		}
 	}
 
@@ -284,6 +326,18 @@ func (w *wtWatcher) round(ctx context.Context) {
 		if w.seenCount[root] < w.discoveryRounds {
 			continue
 		}
+		// A recycled scope whose task reactivated is re-armed at this adoption
+		// point — one of only two re-arm triggers (the other is the query
+		// path). Re-arm counts as a use, so the rebuild cannot be re-recycled
+		// mid-flight (§SEE-1808 R2 MEDIUM-4).
+		if statesOK && registryStates[root] == store.WorktreeStateRecycled && w.env.rearmFunc != nil {
+			if err := w.env.rearmFunc(root); err != nil {
+				log.Printf("watch-worktrees: re-arm for %s failed: %v", root, err)
+				continue
+			}
+			registryStates[root] = store.WorktreeStatePending
+			log.Printf("watch-worktrees: re-armed %s (task reactivated)", root)
+		}
 		// The adoption round runs the first scan itself; stamping
 		// lastReconcileAt now keeps the active/idle cadence correct after it.
 		w.tracked[root] = &wtTrackState{lastReconcileAt: now}
@@ -350,6 +404,14 @@ func (w *wtWatcher) rebuildTracked(ctx context.Context) {
 		}
 		if !active && !hasData {
 			continue
+		}
+		// Same re-arm trigger as round(): a recycled scope whose task is
+		// active again comes back to life here, not inside reconcile.
+		if statesOK && registryStates[root] == store.WorktreeStateRecycled && w.env.rearmFunc != nil {
+			if err := w.env.rearmFunc(root); err != nil {
+				log.Printf("watch-worktrees: re-arm for %s failed: %v", root, err)
+				continue
+			}
 		}
 		w.tracked[root] = &wtTrackState{lastReconcileAt: now}
 		log.Printf("watch-worktrees: rebuilt tracking for %s (active: %v, data: %v)", root, active, hasData)
@@ -668,6 +730,28 @@ func (r *wtIndexRunner) touch(roots []string) error {
 	return reg.TouchAll(ctx, roots, time.Now())
 }
 
+// rearm re-arms a recycled scope at the task-reactivation adoption point.
+func (r *wtIndexRunner) rearm(rootSlash string) error {
+	reg, err := r.registryAccessor()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return reg.Rearm(ctx, rootSlash, time.Now())
+}
+
+// registryDelete removes a registry row the watcher can never adopt.
+func (r *wtIndexRunner) registryDelete(rootSlash string) error {
+	reg, err := r.registryAccessor()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return reg.Delete(ctx, rootSlash)
+}
+
 // idleSweep implements the 24-hour fallback: every registry scope whose last
 // use (query or active task) is older than idleTTL gets its data recycled
 // and its registry row flipped to recycled, regardless of whether the
@@ -678,6 +762,7 @@ func (r *wtIndexRunner) idleSweep(ctx context.Context) error {
 		return fmt.Errorf("failed to open registry for idle sweep: %w", err)
 	}
 	now := time.Now()
+	expiry := now.Add(-r.idleTTL)
 	ids, err := reg.IdleProjects(ctx, r.idleTTL, now)
 	if err != nil {
 		return fmt.Errorf("failed to list idle worktrees: %w", err)
@@ -687,7 +772,7 @@ func (r *wtIndexRunner) idleSweep(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		err = inner.RecycleIdleProject(ctx, id, now)
+		err = inner.RecycleIdleProject(ctx, id, expiry, now)
 		_ = inner.Close()
 		if err != nil {
 			return fmt.Errorf("failed to recycle idle worktree %s: %w", id, err)
@@ -752,9 +837,13 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	registry := inner.Registry()
 	now := time.Now()
 
-	// Lifecycle bookkeeping: first contact registers the scope as pending, a
-	// recycled scope queried or reactivated by its task goes back to pending,
-	// and an ongoing reconcile counts as use.
+	// Lifecycle bookkeeping: first contact registers the scope as pending.
+	// A reconcile is deliberately NOT a "use": refreshing last_used_at here
+	// would keep every directory-backed scope forever young and the 24-hour
+	// idle sweep would never fire (§SEE-1808 R2 HIGH-2). Re-arm is not this
+	// function's job either — a recycled scope that comes due is skipped;
+	// re-arm happens only at its two real triggers, the query path and the
+	// task-reactivation adoption (§SEE-1808 R2 MEDIUM-4).
 	switch state, stateErr := registry.State(ctx, rootSlash); {
 	case stateErr != nil:
 		return fmt.Errorf("failed to read registry state for %s: %w", rootSlash, stateErr)
@@ -763,15 +852,8 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 			return fmt.Errorf("failed to register worktree %s: %w", rootSlash, err)
 		}
 	case state == store.WorktreeStateRecycled:
-		// Re-arm counts as a use: flip to pending AND refresh last_used_at so
-		// the idle sweep cannot re-recycle the scope mid-rebuild.
-		if err := registry.Rearm(ctx, rootSlash, now); err != nil {
-			return fmt.Errorf("failed to re-arm worktree %s: %w", rootSlash, err)
-		}
-	default:
-		if err := registry.Touch(ctx, rootSlash, now); err != nil {
-			return fmt.Errorf("failed to touch worktree %s: %w", rootSlash, err)
-		}
+		log.Printf("watch-worktrees: %s is recycled, skipping reconcile until reused", rootSlash)
+		return nil
 	}
 
 	// Seed from the baseline before the first reconcile: an INSERT..SELECT
