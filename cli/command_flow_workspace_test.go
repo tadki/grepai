@@ -16,6 +16,7 @@ import (
 func TestWorkspaceCommandFlows(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	oldWd, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 	if err := os.Chdir(home); err != nil {
@@ -111,6 +112,7 @@ func TestWorkspaceCommandFlows(t *testing.T) {
 func TestInitCommandFlows(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "initproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

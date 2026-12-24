@@ -53,6 +53,7 @@ func TestCapCallGraphTruncates(t *testing.T) {
 func TestHandleTraceGraphHubTruncation(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "hubproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -110,6 +111,7 @@ func TestHandleTraceGraphHubTruncation(t *testing.T) {
 func TestHandleRPGExploreWithEdges(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "edgeproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

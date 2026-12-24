@@ -17,8 +17,15 @@ func setTestHomeDirCLI(t *testing.T, dir string) func() {
 		return func() { os.Setenv("USERPROFILE", original) }
 	}
 	original := os.Getenv("HOME")
+	originalUserProfile := os.Getenv("USERPROFILE")
+	// os.UserHomeDir reads HOME on unix and USERPROFILE on windows; sandbox
+	// both so the global config dir is always the test's own.
 	os.Setenv("HOME", dir)
-	return func() { os.Setenv("HOME", original) }
+	os.Setenv("USERPROFILE", dir)
+	return func() {
+		os.Setenv("HOME", original)
+		os.Setenv("USERPROFILE", originalUserProfile)
+	}
 }
 
 func TestCreateWorkspaceNonInteractive(t *testing.T) {
