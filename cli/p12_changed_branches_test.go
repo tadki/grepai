@@ -37,25 +37,6 @@ func stubOllamaFull(t *testing.T) *httptest.Server {
 	}))
 }
 
-func captureStderr(t *testing.T, fn func()) string {
-	t.Helper()
-	old := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stderr = w
-	done := make(chan string, 1)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	fn()
-	_ = w.Close()
-	os.Stderr = old
-	return <-done
-}
-
 type flowCombined struct{ text, errText string }
 
 // captureFlowStdoutCombined captures stdout and stderr together for calls

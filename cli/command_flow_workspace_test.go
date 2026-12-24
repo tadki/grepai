@@ -220,7 +220,7 @@ func TestResolveMCPTargetFlows(t *testing.T) {
 	if err := config.SaveWorkspaceConfig(wsCfg); err != nil {
 		t.Fatalf("save workspace config: %v", err)
 	}
-	got, wsName, err = resolveMCPTarget("", "flow-ws")
+	_, wsName, err = resolveMCPTarget("", "flow-ws")
 	if err != nil {
 		t.Fatalf("known workspace flag: %v", err)
 	}
