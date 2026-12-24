@@ -41,12 +41,23 @@ type wtIndexRunner struct {
 	scopeBusy     map[string]bool
 	catchupQueued map[string]bool
 
-	// Bounded regular pass knobs (§SEE-1808 H2 §SPEC-018): a regular worker
-	// slot only indexes up to regularPassMaxFiles files / regularPassMaxDuration
-	// of wall time and hands the rest to the catch-up executor. Zero falls
-	// back to the defaults (tests set small values for determinism).
+	// Bounded regular pass knobs (§SEE-1808 H2 §SPEC-018/§SPEC-026): a regular
+	// worker slot only indexes fresh edits (at or after the scope's freshness
+	// watermark) up to regularPassMaxFiles files / regularPassMaxDuration of
+	// wall time, and hands everything else to the catch-up executor. Zero
+	// falls back to the defaults (tests set small values for determinism).
 	regularPassMaxFiles    int
 	regularPassMaxDuration time.Duration
+
+	// Freshness watermarks (§SPEC-026): per scope, the start time of the most
+	// recent regular pass. Only files modified at/after it (minus a small
+	// slack) are "fresh" and eligible for the inline budget. The first pass
+	// after process start uses startTime, so an edit made after the restart
+	// (but before the scope's first pass) is still fresh.
+	watermarkMu  sync.Mutex
+	watermarks   map[string]time.Time
+	startTime    time.Time
+	processEpoch time.Time
 }
 
 // errScopeTaskBusy is returned by recycle when an index task currently holds
@@ -56,9 +67,43 @@ var errScopeTaskBusy = errors.New("scope index task in flight; recycle deferred"
 const (
 	// wtDefaultRegularPassFiles / wtDefaultRegularPassDuration bound the work
 	// a regular reconcile slot may do before handing the backlog to catch-up.
+	// The wall-clock cap stays small (§SPEC-026): a regular slot must never be
+	// occupied long enough to starve a fresh worktree's seed.
 	wtDefaultRegularPassFiles    = 8
-	wtDefaultRegularPassDuration = 20 * time.Second
+	wtDefaultRegularPassDuration = 5 * time.Second
+	// wtFreshEditSlack widens the freshness watermark so second-granularity
+	// mtimes and scheduling skew cannot demote a genuine fresh edit.
+	wtFreshEditSlack = time.Minute
 )
+
+// beginPassWindow records this regular pass's start as the scope's new
+// freshness watermark and returns the boundary a file must be at/after to
+// count as a fresh edit: the previous watermark (or the process start time on
+// first contact), widened by the slack. The three start points §SPEC-026
+// requires are covered: a freshly seeded scope (previous pass = the seed
+// pass), a scope first seen after a process restart (previous = process
+// start), and a scope whose previous pass left fresh files unprocessed
+// (previous = that pass's start).
+func (r *wtIndexRunner) beginPassWindow(rootSlash string) time.Time {
+	now := time.Now()
+	r.watermarkMu.Lock()
+	defer r.watermarkMu.Unlock()
+	if r.watermarks == nil {
+		r.watermarks = map[string]time.Time{}
+	}
+	previous, ok := r.watermarks[rootSlash]
+	if !ok {
+		previous = r.startTime
+		if previous.IsZero() {
+			previous = r.processEpoch
+		}
+		if previous.IsZero() {
+			previous = now
+		}
+	}
+	r.watermarks[rootSlash] = now
+	return previous.Add(-wtFreshEditSlack)
+}
 
 func (r *wtIndexRunner) regularPassBudget() (int, time.Duration) {
 	maxFiles := r.regularPassMaxFiles
@@ -449,6 +494,11 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		return nil
 	}
 
+	// Record this pass's start as the scope's freshness watermark before any
+	// seed work, so a worktree seeded by THIS pass counts the seed as its
+	// previous watermark (§SPEC-026 case "just seeded").
+	freshSince := r.beginPassWindow(rootSlash)
+
 	// Seed from the baseline before the first reconcile: an INSERT..SELECT
 	// inside Postgres copies the vectors verbatim (no network, no embedder),
 	// and the seeded document hashes make the indexer skip every unchanged
@@ -522,6 +572,7 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{
 		maxFiles:    maxFiles,
 		maxDuration: maxDuration,
+		freshSince:  freshSince,
 		guard:       guard,
 	})
 	if err != nil {
