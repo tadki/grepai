@@ -36,8 +36,8 @@ type wtEnv struct {
 	reconcileFunc      func(ctx context.Context, rootSlash string) error
 	recycleFunc        func(ctx context.Context, rootSlash string) error
 	candidatesFunc     func() []string
-	registryStatesFunc func() map[string]string
-	touchFunc          func(rootSlash string) error
+	registryStatesFunc func() (map[string]string, bool)
+	touchFunc          func(roots []string) error
 	idleSweepFunc      func(ctx context.Context) error
 }
 
@@ -57,12 +57,14 @@ type wtWatcher struct {
 	discoveryRounds   int
 	idleSweepInterval time.Duration
 	idleTTL           time.Duration
+	touchInterval     time.Duration
 	env               wtEnv
 
 	mu            sync.Mutex
 	tracked       map[string]*wtTrackState
 	seenCount     map[string]int
 	lastIdleSweep time.Time
+	lastTouchAt   time.Time
 }
 
 func (w *wtWatcher) isTaskActive(root string) bool {
@@ -92,11 +94,20 @@ func taskDirForRoot(rootSlash string) string {
 	return rootSlash[:second]
 }
 
+// registryHasData maps a registry state to the watcher's "does this scope
+// hold index data" answer: pending and ready scopes have (or are getting)
+// data; recycled and unknown scopes have none. With this answer the discovery
+// loop never needs to open a store just to probe (§SEE-1808 R1 HIGH-1).
+func registryHasData(states map[string]string, root string) bool {
+	state := states[root]
+	return state == store.WorktreeStatePending || state == store.WorktreeStateReady
+}
+
 // round runs one scan cycle over the union of discovered candidates and
 // currently tracked roots: it refreshes last-used for active tasks, runs the
-// 24-hour idle sweep at its bounded cadence, adopts new worktrees, and
-// dispatches due reconciliations with newly discovered and pending scopes
-// first.
+// 24-hour idle sweep at its bounded cadence, drops recycled scopes from
+// tracking, adopts new worktrees, and dispatches due reconciliations with
+// newly discovered and pending scopes first.
 func (w *wtWatcher) round(ctx context.Context) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -104,23 +115,60 @@ func (w *wtWatcher) round(ctx context.Context) {
 	allowed := w.env.allowedOrigins()
 	now := w.env.nowFunc()
 
-	// Registry states drive two decisions (pending-scope rebuild adoption and
-	// due-list priority); one read per round keeps both cheap. A nil result
-	// means "no hints" — adoption and dispatch fall back to the data probe.
+	// Registry states drive the data-or-not answer, pending-scope rebuild
+	// adoption and due-list priority; one read per round keeps all three
+	// cheap. When the registry is unavailable the watcher falls back to the
+	// store probe, capped per round so a broken registry cannot turn the 1s
+	// tick into a store-opening storm.
 	var registryStates map[string]string
+	statesOK := false
 	if w.env.registryStatesFunc != nil {
-		registryStates = w.env.registryStatesFunc()
+		registryStates, statesOK = w.env.registryStatesFunc()
+	}
+	probesUsed := 0
+	probeData := func(root string) bool {
+		if statesOK {
+			return registryHasData(registryStates, root)
+		}
+		if probesUsed >= wtMaxDataProbes || w.env.hasProjectData == nil {
+			return false
+		}
+		probesUsed++
+		hasData, err := w.env.hasProjectData(root)
+		if err != nil {
+			log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
+			return false
+		}
+		return hasData
+	}
+
+	// A recycled scope is out of the lifecycle until something uses it again
+	// (a query flips it to pending, or its task reactivates): drop it from
+	// tracking so the reconcile cadence cannot silently rebuild it forever
+	// (§SEE-1808 R1 MEDIUM-1a).
+	if statesOK {
+		for root := range w.tracked {
+			if registryStates[root] == store.WorktreeStateRecycled {
+				delete(w.tracked, root)
+				log.Printf("watch-worktrees: %s is recycled, dropping from tracking until reused", root)
+			}
+		}
 	}
 
 	// A worktree whose owning task is still active is "in use": refresh its
-	// last_used_at every round so the idle sweep can never recycle it while
-	// its task runs.
+	// last_used_at so the idle sweep can never recycle it while its task
+	// runs. One set-based statement per window, never one per scope per tick.
 	if w.env.touchFunc != nil {
+		var activeRoots []string
 		for root := range w.tracked {
 			if w.isTaskActive(root) {
-				if err := w.env.touchFunc(root); err != nil {
-					log.Printf("watch-worktrees: last-used refresh for %s failed: %v", root, err)
-				}
+				activeRoots = append(activeRoots, root)
+			}
+		}
+		if len(activeRoots) > 0 && (w.lastTouchAt.IsZero() || now.Sub(w.lastTouchAt) >= w.touchInterval) {
+			w.lastTouchAt = now
+			if err := w.env.touchFunc(activeRoots); err != nil {
+				log.Printf("watch-worktrees: last-used refresh failed: %v", err)
 			}
 		}
 	}
@@ -211,23 +259,19 @@ func (w *wtWatcher) round(ctx context.Context) {
 
 		if !active {
 			// Restart rebuild semantics: an untracked, inactive directory is
-			// adopted when it already holds project data or when its registry
-			// state is pending (a recycled-then-queried scope whose rebuild
-			// was requested by the query side); history directories without
-			// either are never indexed.
-			hasData, err := w.env.hasProjectData(root)
-			if err != nil {
-				log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
-				continue
-			}
-			pendingScope := registryStates[root] == store.WorktreeStatePending
-			if !hasData && !pendingScope {
+			// adopted when the registry says it holds data (pending/ready) or
+			// when its state is pending (a recycled-then-queried scope whose
+			// rebuild was requested by the query side); history directories
+			// without either are never indexed. No store probe while the
+			// registry answers.
+			hasData := probeData(root)
+			if !hasData {
 				delete(w.seenCount, root)
 				continue
 			}
 			w.tracked[root] = &wtTrackState{lastReconcileAt: now}
-			log.Printf("watch-worktrees: adopted existing index for %s (idle)", root)
-			if pendingScope {
+			log.Printf("watch-worktrees: adopted existing index for %s (idle, state: %s)", root, registryStates[root])
+			if registryStates[root] == store.WorktreeStatePending {
 				// The rebuild was already requested — run it this round.
 				duePriority = append(duePriority, root)
 			}
@@ -240,15 +284,10 @@ func (w *wtWatcher) round(ctx context.Context) {
 		if w.seenCount[root] < w.discoveryRounds {
 			continue
 		}
-		hasData, err := w.env.hasProjectData(root)
-		if err != nil {
-			log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
-			continue
-		}
 		// The adoption round runs the first scan itself; stamping
 		// lastReconcileAt now keeps the active/idle cadence correct after it.
 		w.tracked[root] = &wtTrackState{lastReconcileAt: now}
-		log.Printf("watch-worktrees: adopted %s (active, existing data: %v)", root, hasData)
+		log.Printf("watch-worktrees: adopted %s (active, state: %s)", root, registryStates[root])
 		duePriority = append(duePriority, root)
 	}
 
@@ -274,14 +313,21 @@ func (w *wtWatcher) round(ctx context.Context) {
 }
 
 // rebuildTracked reconstructs the tracked set after a process restart: every
-// discovered directory that still exists and is either active or already
-// holds index data is adopted without triggering scans.
+// discovered directory that still exists and is either active or holds index
+// data per the registry (capped store probes only when the registry is
+// unavailable) is adopted without triggering scans.
 func (w *wtWatcher) rebuildTracked(ctx context.Context) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	allowed := w.env.allowedOrigins()
 	now := w.env.nowFunc()
+	var registryStates map[string]string
+	statesOK := false
+	if w.env.registryStatesFunc != nil {
+		registryStates, statesOK = w.env.registryStatesFunc()
+	}
+	probesUsed := 0
 	for _, root := range w.env.candidatesFunc() {
 		if _, err := w.env.statFunc(root); err != nil {
 			continue
@@ -291,10 +337,16 @@ func (w *wtWatcher) rebuildTracked(ctx context.Context) {
 			continue
 		}
 		active := w.isTaskActive(root)
-		hasData, err := w.env.hasProjectData(root)
-		if err != nil {
-			log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
-			continue
+		var hasData bool
+		if statesOK {
+			hasData = registryHasData(registryStates, root)
+		} else if w.env.hasProjectData != nil && probesUsed < wtMaxDataProbes {
+			probesUsed++
+			hasData, err = w.env.hasProjectData(root)
+			if err != nil {
+				log.Printf("watch-worktrees: data probe for %s failed: %v", root, err)
+				continue
+			}
 		}
 		if !active && !hasData {
 			continue
@@ -585,34 +637,35 @@ func (r *wtIndexRunner) registryAccessor() (*store.WorktreeRegistry, error) {
 	return reg, nil
 }
 
-// registryStates answers the round loop's pending-detection and dispatch
-// priority query; a failure yields an empty map (no priority hints) instead
-// of stopping discovery.
-func (r *wtIndexRunner) registryStates() map[string]string {
+// registryStates answers the round loop's pending-detection, data-or-not and
+// dispatch priority questions from the small registry table. The bool is
+// false when the registry cannot be read at all — the watcher may then fall
+// back to (capped) store probes.
+func (r *wtIndexRunner) registryStates() (map[string]string, bool) {
 	reg, err := r.registryAccessor()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	states, err := reg.States(ctx)
 	if err != nil {
 		log.Printf("watch-worktrees: registry states query failed: %v", err)
-		return map[string]string{}
+		return nil, false
 	}
-	return states
+	return states, true
 }
 
-// touch refreshes a worktree's last_used_at (the watcher-side "use" signal:
-// the owning task is still active).
-func (r *wtIndexRunner) touch(rootSlash string) error {
+// touch refreshes last_used_at for the set of scopes whose owning task is
+// still active (the watcher-side "use" signal) in one statement.
+func (r *wtIndexRunner) touch(roots []string) error {
 	reg, err := r.registryAccessor()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return reg.Touch(ctx, rootSlash, time.Now())
+	return reg.TouchAll(ctx, roots, time.Now())
 }
 
 // idleSweep implements the 24-hour fallback: every registry scope whose last
@@ -710,7 +763,9 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 			return fmt.Errorf("failed to register worktree %s: %w", rootSlash, err)
 		}
 	case state == store.WorktreeStateRecycled:
-		if err := registry.SetState(ctx, rootSlash, store.WorktreeStatePending, now); err != nil {
+		// Re-arm counts as a use: flip to pending AND refresh last_used_at so
+		// the idle sweep cannot re-recycle the scope mid-rebuild.
+		if err := registry.Rearm(ctx, rootSlash, now); err != nil {
 			return fmt.Errorf("failed to re-arm worktree %s: %w", rootSlash, err)
 		}
 	default:

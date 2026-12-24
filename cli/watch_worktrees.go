@@ -48,6 +48,13 @@ const (
 	// it (no query, no active task) before its data is recycled.
 	wtIdleSweepInterval = 60 * time.Second
 	wtIdleTTL           = 24 * time.Hour
+
+	// wtTouchInterval caps how often the watcher refreshes last_used_at for
+	// its active scopes (one set-based statement per window); wtMaxDataProbes
+	// caps the store-probe fallback for adoption decisions when the registry
+	// is unavailable, so the 1s tick can never turn into a probe storm.
+	wtTouchInterval = 60 * time.Second
+	wtMaxDataProbes = 8
 )
 
 var watchWorktreesCmd = &cobra.Command{
@@ -167,6 +174,7 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 		discoveryRounds:   discoveryRounds,
 		idleSweepInterval: wtIdleSweepInterval,
 		idleTTL:           idleTTL,
+		touchInterval:     wtTouchInterval,
 		env: wtEnv{
 			statFunc:         func(p string) (os.FileInfo, error) { return os.Stat(p) },
 			lockHeldFunc:     worktreeTaskLockHeld,

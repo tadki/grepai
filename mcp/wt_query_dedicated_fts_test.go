@@ -601,3 +601,36 @@ func wtMcpBaselineCounts(t *testing.T, ctx context.Context, dsn string) (int64, 
 	}
 	return chunks, docs
 }
+
+// wtResetPGStats zeroes the per-table access counters (the isolated test
+// superuser) so a heap-scan assertion measures only the window that follows.
+func wtResetPGStats(t *testing.T, ctx context.Context, dsn string) error {
+	t.Helper()
+	conn, err := pgxConnectMcp(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	_, err = conn.Exec(ctx, `SELECT pg_stat_reset()`)
+	return err
+}
+
+// wtSeqScans reads the cumulative sequential-scan counter of one table.
+func wtSeqScans(t *testing.T, ctx context.Context, dsn, table string) (int64, error) {
+	t.Helper()
+	conn, err := pgxConnectMcp(ctx, dsn)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var seqScan int64
+	if err := conn.QueryRow(ctx,
+		`SELECT seq_scan FROM pg_stat_user_tables WHERE relname = $1`, table).Scan(&seqScan); err != nil {
+		return 0, err
+	}
+	return seqScan, nil
+}
+
+func pgxConnectMcp(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	return pgx.Connect(ctx, dsn)
+}

@@ -104,10 +104,18 @@ func ensureWorktreeRegistryTable(ctx context.Context, pool *pgxpool.Pool) error 
 		project_id TEXT PRIMARY KEY,
 		state TEXT NOT NULL,
 		last_used_at TIMESTAMPTZ NOT NULL,
-		updated_at TIMESTAMPTZ NOT NULL
+		updated_at TIMESTAMPTZ NOT NULL,
+		chunk_version BIGINT NOT NULL DEFAULT 0
 	)`, WorktreeRegistryTable))
 	if err != nil {
 		return fmt.Errorf("failed to create worktree registry table: %w", err)
+	}
+	// Upgrade path for tables created before chunk_version existed: the
+	// lexical syncer's per-second digest reads this column from the small
+	// registry instead of scanning the chunk heap (§SEE-1808 R1 MEDIUM-3).
+	if _, err := pool.Exec(ctx, fmt.Sprintf(
+		`ALTER TABLE %s ADD COLUMN IF NOT EXISTS chunk_version BIGINT NOT NULL DEFAULT 0`, WorktreeRegistryTable)); err != nil {
+		return fmt.Errorf("failed to add chunk_version to worktree registry table: %w", err)
 	}
 	return nil
 }
@@ -115,6 +123,25 @@ func ensureWorktreeRegistryTable(ctx context.Context, pool *pgxpool.Pool) error 
 // Registry returns a registry accessor sharing this store's connection pool.
 func (s *WorktreePostgresStore) Registry() *WorktreeRegistry {
 	return &WorktreeRegistry{pool: s.pool}
+}
+
+// bumpChunkVersion records that this scope's chunk rows changed so the
+// lexical syncer's registry-digest (which never reads the chunk heap) picks
+// the scope up. Direct store writes without prior lifecycle contact also
+// create the registry row here, keeping "chunks exist ⇒ digest sees the
+// scope" invariant.
+func (s *WorktreePostgresStore) bumpChunkVersion(ctx context.Context, projectID string) error {
+	if err := s.Registry().EnsureEntry(ctx, projectID, time.Now()); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx,
+		fmt.Sprintf(`UPDATE %s SET chunk_version = chunk_version + 1, updated_at = $2 WHERE project_id = $1`, WorktreeRegistryTable),
+		projectID, time.Now(),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to bump chunk version for %q: %w", projectID, err)
+	}
+	return nil
 }
 
 func (s *WorktreePostgresStore) SaveChunks(ctx context.Context, chunks []Chunk) error {
@@ -153,7 +180,7 @@ func (s *WorktreePostgresStore) SaveChunks(ctx context.Context, chunks []Chunk) 
 		}
 	}
 
-	return nil
+	return s.bumpChunkVersion(ctx, s.projectID)
 }
 
 func (s *WorktreePostgresStore) DeleteByFile(ctx context.Context, filePath string) error {
@@ -164,7 +191,7 @@ func (s *WorktreePostgresStore) DeleteByFile(ctx context.Context, filePath strin
 	if err != nil {
 		return fmt.Errorf("failed to delete chunks: %w", err)
 	}
-	return nil
+	return s.bumpChunkVersion(ctx, s.projectID)
 }
 
 func (s *WorktreePostgresStore) Search(ctx context.Context, queryVector []float32, limit int, opts SearchOptions) ([]SearchResult, error) {
@@ -602,7 +629,7 @@ func (s *WorktreePostgresStore) RecycleIdleProject(ctx context.Context, projectI
 		return fmt.Errorf("failed to recycle project documents for %q: %w", projectID, err)
 	}
 	if _, err := tx.Exec(ctx,
-		fmt.Sprintf(`UPDATE %s SET state = $2, updated_at = $3 WHERE project_id = $1`, WorktreeRegistryTable),
+		fmt.Sprintf(`UPDATE %s SET state = $2, updated_at = $3, chunk_version = chunk_version + 1 WHERE project_id = $1`, WorktreeRegistryTable),
 		projectID, WorktreeStateRecycled, now,
 	); err != nil {
 		return fmt.Errorf("failed to mark project %q recycled: %w", projectID, err)
@@ -670,6 +697,13 @@ func (s *WorktreePostgresStore) SeedFromBaseline(ctx context.Context, baselinePr
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, 0, fmt.Errorf("failed to commit baseline seed: %w", err)
+	}
+
+	// The seed wrote chunk rows: bump the digest version so the lexical
+	// syncer picks the scope up. A failure here must not pass silently — the
+	// caller aborts and the idempotent seed converges on the next round.
+	if err := s.bumpChunkVersion(ctx, s.projectID); err != nil {
+		return 0, 0, fmt.Errorf("failed to bump chunk version after seed: %w", err)
 	}
 
 	return chunkRes.RowsAffected(), docRes.RowsAffected(), nil
