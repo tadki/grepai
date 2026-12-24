@@ -140,7 +140,7 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 			db.Close()
 			return fmt.Errorf("failed to rebuild wt_sync_digest in %s: %w", s.dbPath, err)
 		}
-		log.Printf("worktree lexical file %s: rebuilt wt_sync_digest from the pre-R1 shape", s.dbPath)
+		log.Printf("worktree lexical file %q: rebuilt wt_sync_digest from the pre-R1 shape", s.dbPath)
 	}
 
 	pool, err := pgxpool.New(ctx, s.dsn)
