@@ -34,6 +34,9 @@ type Server struct {
 	projectRoot   string
 	workspaceName string // non-empty when started via --workspace or auto-detect
 	recorder      *stats.Recorder
+	// wtFtsSyncer overrides the process-wide worktree lexical syncer
+	// singleton (test injection; production leaves it nil).
+	wtFtsSyncer *worktreeFTSSyncer
 }
 
 // SearchResult is a lightweight struct for MCP output.

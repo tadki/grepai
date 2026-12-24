@@ -1,0 +1,511 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	_ "modernc.org/sqlite" // pure-Go sqlite driver (FTS5 enabled)
+)
+
+// wtChunksFtsDDL is the lexical table the worktree lexical file is created
+// with — byte-identical to litellm-gateway's _vendor/hybrid_search.py
+// _open_db statement, so both builders produce interchangeable tables and the
+// fts5 query path cannot tell them apart.
+const wtChunksFtsDDL = "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(chunk_key UNINDEXED, file_path UNINDEXED, start_line UNINDEXED, end_line UNINDEXED, project UNINDEXED, content, tokenize='trigram')"
+
+// wtFTSPathFor derives the shared worktree lexical file from the baseline
+// lexical path: same directory, fixed file name (§SEE-1808 D4 — the path is
+// never configured, so no workspace.yaml change is needed).
+func wtFTSPathFor(baselineSqlitePath string) string {
+	return filepath.Join(filepath.Dir(baselineSqlitePath), "worktrees_fts.sqlite")
+}
+
+// worktreeFTSSyncer maintains worktrees_fts.sqlite from the dedicated
+// worktree chunk tables: a lightweight per-second digest over
+// grepai_worktree_chunks detects which scopes changed, and only changed
+// scopes are re-read and applied in small WAL transactions keyed by rowid
+// (§SEE-1808 D5). The digest is persisted inside the SQLite file so a restart
+// never triggers a full resync.
+type worktreeFTSSyncer struct {
+	dsn          string
+	dbPath       string
+	pollInterval time.Duration
+
+	mu       sync.Mutex // serializes open/syncOnce/stop
+	db       *sql.DB    // long-lived write connection (rowid bookkeeping)
+	pool     *pgxpool.Pool
+	digest   map[string]wtFTSDigest
+	stopChan chan struct{}
+	stopped  bool
+	started  bool
+	done     chan struct{}
+}
+
+type wtFTSDigest struct {
+	chunkCount   int64
+	maxUpdatedAt string // Postgres timestamp ::text rendering; equality is the change signal
+}
+
+func newWorktreeFTSSyncer(dsn, dbPath string) *worktreeFTSSyncer {
+	return &worktreeFTSSyncer{
+		dsn:          dsn,
+		dbPath:       dbPath,
+		pollInterval: time.Second,
+		digest:       map[string]wtFTSDigest{},
+		stopChan:     make(chan struct{}),
+		done:         make(chan struct{}),
+	}
+}
+
+// open creates the SQLite file (WAL + vendor-shaped schema + bookkeeping
+// tables), loads the persisted digest, and connects to Postgres.
+func (s *worktreeFTSSyncer) open(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		return nil
+	}
+
+	// The lexical file lives next to the baseline one; create the directory
+	// if it is missing so first use does not depend on deployment history.
+	if err := os.MkdirAll(filepath.Dir(s.dbPath), 0o750); err != nil {
+		return fmt.Errorf("failed to create lexical file directory for %s: %w", s.dbPath, err)
+	}
+
+	// busy_timeout lets a writer wait out another connection's brief WAL
+	// write lock instead of failing the sync pass outright.
+	db, err := sql.Open("sqlite", "file:"+s.dbPath+"?_pragma=busy_timeout(3000)")
+	if err != nil {
+		return fmt.Errorf("failed to open worktree lexical file %s: %w", s.dbPath, err)
+	}
+	// WAL from the very first moment: writers never block readers (§D4).
+	for _, stmt := range []string{
+		`PRAGMA journal_mode=wal`,
+		wtChunksFtsDDL,
+		`CREATE TABLE IF NOT EXISTS wt_fts_meta (chunk_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, rowid INTEGER NOT NULL, sha TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_wt_fts_meta_project ON wt_fts_meta(project_id)`,
+		`CREATE TABLE IF NOT EXISTS wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_count INTEGER NOT NULL, max_updated_at TEXT NOT NULL)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			db.Close()
+			return fmt.Errorf("failed to initialize worktree lexical file %s: %w", s.dbPath, err)
+		}
+	}
+
+	pool, err := pgxpool.New(ctx, s.dsn)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("failed to connect to postgres for lexical sync: %w", err)
+	}
+
+	s.db = db
+	s.pool = pool
+	if err := s.loadDigestLocked(ctx); err != nil {
+		s.pool.Close()
+		s.db.Close()
+		s.db = nil
+		return err
+	}
+	return nil
+}
+
+// loadDigestLocked reads the persisted per-scope digest so a restarted
+// process skips unchanged scopes instead of resyncing everything.
+func (s *worktreeFTSSyncer) loadDigestLocked(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT project_id, chunk_count, max_updated_at FROM wt_sync_digest`)
+	if err != nil {
+		return fmt.Errorf("failed to load lexical sync digest: %w", err)
+	}
+	defer rows.Close()
+	digest := map[string]wtFTSDigest{}
+	for rows.Next() {
+		var projectID string
+		var d wtFTSDigest
+		if err := rows.Scan(&projectID, &d.chunkCount, &d.maxUpdatedAt); err != nil {
+			return fmt.Errorf("failed to scan lexical sync digest: %w", err)
+		}
+		digest[projectID] = d
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate lexical sync digest: %w", err)
+	}
+	s.digest = digest
+	return nil
+}
+
+// start launches the background poll loop (one sync pass per pollInterval).
+// It returns immediately; failures inside the loop are logged, never fatal —
+// the next tick retries.
+func (s *worktreeFTSSyncer) start() {
+	s.mu.Lock()
+	if s.stopped || s.db == nil || s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+	go func() {
+		defer close(s.done)
+		ticker := time.NewTicker(s.pollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopChan:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if err := s.syncOnce(ctx); err != nil {
+					log.Printf("worktree lexical sync pass failed: %v", err)
+				}
+				cancel()
+			}
+		}
+	}()
+}
+
+func (s *worktreeFTSSyncer) stop() {
+	s.mu.Lock()
+	if s.stopped || s.db == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	wasStarted := s.started
+	if s.started {
+		close(s.stopChan)
+	}
+	pool, db := s.pool, s.db
+	s.mu.Unlock()
+
+	if wasStarted {
+		<-s.done // the poll loop exits before its resources are closed
+	}
+	pool.Close()
+	db.Close()
+}
+
+func (s *worktreeFTSSyncer) close() error {
+	s.stop()
+	return nil
+}
+
+// syncOnce runs one reconcile pass: the digest query decides which scopes
+// changed; unchanged scopes cost nothing beyond the single grouped query.
+func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("worktree lexical syncer is not open")
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT project_id, COUNT(*), COALESCE(MAX(updated_at)::text, '') FROM grepai_worktree_chunks GROUP BY project_id`)
+	if err != nil {
+		return fmt.Errorf("failed to read worktree chunk digest: %w", err)
+	}
+	current := map[string]wtFTSDigest{}
+	for rows.Next() {
+		var projectID string
+		var d wtFTSDigest
+		var maxUpd string
+		if err := rows.Scan(&projectID, &d.chunkCount, &maxUpd); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan worktree chunk digest: %w", err)
+		}
+		d.maxUpdatedAt = maxUpd
+		current[projectID] = d
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate worktree chunk digest: %w", err)
+	}
+
+	// Scopes that vanished from Postgres lose their lexical rows.
+	for projectID := range s.digest {
+		if _, alive := current[projectID]; !alive {
+			if err := s.removeScopeLocked(ctx, projectID); err != nil {
+				return err
+			}
+			delete(s.digest, projectID)
+			if _, err := s.db.ExecContext(ctx, `DELETE FROM wt_sync_digest WHERE project_id = ?`, projectID); err != nil {
+				return fmt.Errorf("failed to clear digest row for %q: %w", projectID, err)
+			}
+		}
+	}
+
+	for projectID, d := range current {
+		prev, seen := s.digest[projectID]
+		if seen && prev == d {
+			continue
+		}
+		if err := s.syncScopeLocked(ctx, projectID); err != nil {
+			return err
+		}
+		s.digest[projectID] = d
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO wt_sync_digest (project_id, chunk_count, max_updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(project_id) DO UPDATE SET chunk_count = excluded.chunk_count, max_updated_at = excluded.max_updated_at`,
+			projectID, d.chunkCount, d.maxUpdatedAt); err != nil {
+			return fmt.Errorf("failed to persist digest for %q: %w", projectID, err)
+		}
+	}
+	return nil
+}
+
+// syncScopeLocked applies one scope's delta: rows are compared by content
+// hash, removals and rewrites go through the bookkept SQLite rowid (never a
+// full-scan delete on an UNINDEXED column), and statements commit in
+// transactions of at most 500 rows.
+func (s *worktreeFTSSyncer) syncScopeLocked(ctx context.Context, projectID string) error {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, file_path, start_line, end_line, content FROM grepai_worktree_chunks WHERE project_id = $1`, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to read worktree rows for %q: %w", projectID, err)
+	}
+	type ftsRow struct {
+		id        string
+		filePath  string
+		startLine int
+		endLine   int
+		content   string
+		sha       string
+	}
+	desired := map[string]ftsRow{}
+	for rows.Next() {
+		var r ftsRow
+		if err := rows.Scan(&r.id, &r.filePath, &r.startLine, &r.endLine, &r.content); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan worktree row for %q: %w", projectID, err)
+		}
+		sum := sha256.Sum256([]byte(r.content))
+		r.sha = hex.EncodeToString(sum[:])
+		desired[r.id] = r
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate worktree rows for %q: %w", projectID, err)
+	}
+
+	meta := map[string]struct {
+		rowid int64
+		sha   string
+	}{}
+	metaRows, err := s.db.QueryContext(ctx, `SELECT chunk_key, rowid, sha FROM wt_fts_meta WHERE project_id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to read lexical meta for %q: %w", projectID, err)
+	}
+	for metaRows.Next() {
+		var key string
+		var rowid int64
+		var sha string
+		if err := metaRows.Scan(&key, &rowid, &sha); err != nil {
+			metaRows.Close()
+			return fmt.Errorf("failed to scan lexical meta for %q: %w", projectID, err)
+		}
+		meta[key] = struct {
+			rowid int64
+			sha   string
+		}{rowid, sha}
+	}
+	metaRows.Close()
+	if err := metaRows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate lexical meta for %q: %w", projectID, err)
+	}
+
+	// Classify the delta first so each transaction stays under the batch cap.
+	var inserts []ftsRow
+	var updates []ftsRow // delete old rowid + insert
+	var deletes []int64  // rowids
+	for key, want := range desired {
+		m, exists := meta[key]
+		if !exists {
+			inserts = append(inserts, want)
+		} else if m.sha != want.sha {
+			updates = append(updates, want)
+			deletes = append(deletes, m.rowid)
+		}
+	}
+	for key, m := range meta {
+		if _, alive := desired[key]; !alive {
+			deletes = append(deletes, m.rowid)
+		}
+	}
+
+	writeBatch := func(fn func(tx *sql.Tx) error) error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin lexical batch for %q: %w", projectID, err)
+		}
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("failed to commit lexical batch for %q: %w", projectID, err)
+		}
+		return nil
+	}
+
+	const batchCap = 500
+	// Deletes first, in rowid batches — a rewrite is delete+insert, so the
+	// delete pass must land before the insert pass re-adds the key.
+	for start := 0; start < len(deletes); start += batchCap {
+		end := start + batchCap
+		if end > len(deletes) {
+			end = len(deletes)
+		}
+		batch := deletes[start:end]
+		if err := writeBatch(func(tx *sql.Tx) error {
+			for _, rowid := range batch {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM chunks_fts WHERE rowid = ?`, rowid); err != nil {
+					return fmt.Errorf("failed to delete lexical row (rowid %d) for %q: %w", rowid, projectID, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	applyRow := func(tx *sql.Tx, r ftsRow) (int64, error) {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			r.id, r.filePath, r.startLine, r.endLine, projectID, r.content)
+		if err != nil {
+			return 0, fmt.Errorf("failed to insert lexical row %q for %q: %w", r.id, projectID, err)
+		}
+		rowid, err := res.LastInsertId()
+		if err != nil {
+			return 0, fmt.Errorf("failed to read lexical rowid for %q: %w", r.id, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO wt_fts_meta (chunk_key, project_id, rowid, sha) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(chunk_key) DO UPDATE SET rowid = excluded.rowid, sha = excluded.sha`,
+			r.id, projectID, rowid, r.sha); err != nil {
+			return 0, fmt.Errorf("failed to bookkeep lexical row %q for %q: %w", r.id, projectID, err)
+		}
+		return rowid, nil
+	}
+
+	for start := 0; start < len(updates); start += batchCap {
+		end := start + batchCap
+		if end > len(updates) {
+			end = len(updates)
+		}
+		batch := updates[start:end]
+		if err := writeBatch(func(tx *sql.Tx) error {
+			for _, r := range batch {
+				if _, err := applyRow(tx, r); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(inserts); start += batchCap {
+		end := start + batchCap
+		if end > len(inserts) {
+			end = len(inserts)
+		}
+		batch := inserts[start:end]
+		if err := writeBatch(func(tx *sql.Tx) error {
+			for _, r := range batch {
+				if _, err := applyRow(tx, r); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeScopeLocked deletes every lexical row and meta row of one scope.
+func (s *worktreeFTSSyncer) removeScopeLocked(ctx context.Context, projectID string) error {
+	metaRows, err := s.db.QueryContext(ctx, `SELECT rowid FROM wt_fts_meta WHERE project_id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to read lexical meta for removed scope %q: %w", projectID, err)
+	}
+	var rowids []int64
+	for metaRows.Next() {
+		var rowid int64
+		if err := metaRows.Scan(&rowid); err != nil {
+			metaRows.Close()
+			return fmt.Errorf("failed to scan lexical meta for removed scope %q: %w", projectID, err)
+		}
+		rowids = append(rowids, rowid)
+	}
+	metaRows.Close()
+	if err := metaRows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate lexical meta for removed scope %q: %w", projectID, err)
+	}
+
+	const batchCap = 500
+	for start := 0; start < len(rowids); start += batchCap {
+		end := start + batchCap
+		if end > len(rowids) {
+			end = len(rowids)
+		}
+		batch := rowids[start:end]
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin lexical cleanup for %q: %w", projectID, err)
+		}
+		for _, rowid := range batch {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM chunks_fts WHERE rowid = ?`, rowid); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("failed to delete lexical row (rowid %d) for removed scope %q: %w", rowid, projectID, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("failed to commit lexical cleanup for %q: %w", projectID, err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM wt_fts_meta WHERE project_id = ?`, projectID); err != nil {
+		return fmt.Errorf("failed to clear lexical meta for removed scope %q: %w", projectID, err)
+	}
+	return nil
+}
+
+// Process-wide singleton: the first worktree query opens and starts the
+// syncer; subsequent queries reuse it (§SEE-1808 D5 — one embedded loop per
+// mcp-serve process, lazily started).
+var (
+	wtFtsMu      sync.Mutex
+	wtFtsShared  *worktreeFTSSyncer
+	wtFtsStarted bool
+)
+
+// ensureWorktreeFTSSyncer returns the process singleton, opening and starting
+// it on first use. An error is returned (not cached) so a transient Postgres
+// hiccup retries on the next query.
+func ensureWorktreeFTSSyncer(dsn, dbPath string) (*worktreeFTSSyncer, error) {
+	wtFtsMu.Lock()
+	defer wtFtsMu.Unlock()
+	if wtFtsStarted {
+		return wtFtsShared, nil
+	}
+	s := newWorktreeFTSSyncer(dsn, dbPath)
+	if err := s.open(context.Background()); err != nil {
+		return nil, err
+	}
+	s.start()
+	wtFtsShared = s
+	wtFtsStarted = true
+	return s, nil
+}
