@@ -63,8 +63,10 @@ var watchWorktreesCmd = &cobra.Command{
 	Long: `Scan the Multica workspaces root for worktree directories and keep a private
 semantic index for each of them (project id = the worktree root path).
 
-Every scan-interval each tracked worktree runs a zero-watermark hash
-reconciliation; worktrees whose task ended drop to the idle cadence; a
+A fast discovery tick (--discovery-interval, default 1s) picks up new
+worktree directories within seconds; active worktrees run a zero-watermark
+hash reconciliation every --scan-interval (default 10s); worktrees whose
+task ended drop to the idle cadence (--idle-interval, default 5m); a
 worktree directory that is confirmed gone twice is recycled from the shared
 store; a worktree whose last use (query or active task) is older than
 --idle-ttl is recycled even if its directory still exists. The first
@@ -164,10 +166,36 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	w := newWTWatcher(ctx, ws, scanRootFlag, scanInterval, idleInterval, confirmInterval, idleTTL, discoveryRounds)
+
+	w.rebuildTracked(ctx)
+	log.Printf("watch-worktrees: tracking %d worktree(s) under %s", len(w.trackedRoots()), scanRootFlag)
+
+	ticker := time.NewTicker(discoveryInterval)
+	defer ticker.Stop()
+	w.round(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-daemon.StopChannel():
+			return nil
+		case <-ticker.C:
+			w.round(ctx)
+		}
+	}
+}
+
+// newWTWatcher assembles the watch-worktrees watcher with its production
+// environment: an index runner bound to the workspace store, the daemon
+// checker and the origin resolver, wired into the watcher's function seams.
+func newWTWatcher(ctx context.Context, ws *config.Workspace, scanRoot string,
+	scanInterval, idleInterval, confirmInterval, idleTTL time.Duration, discoveryRounds int,
+) *wtWatcher {
 	runner := &wtIndexRunner{ws: ws, origins: newWTOriginResolver(ws), idleTTL: idleTTL}
 	daemonChecker := &wtDaemonChecker{}
-	w := &wtWatcher{
-		scanRoot:          scanRootFlag,
+	return &wtWatcher{
+		scanRoot:          scanRoot,
 		scanInterval:      scanInterval,
 		idleInterval:      idleInterval,
 		confirmInterval:   confirmInterval,
@@ -212,27 +240,10 @@ func runWatchWorktrees(cmd *cobra.Command, _ []string) error {
 			registryDeleteFunc: runner.registryDelete,
 			idleSweepFunc:      runner.idleSweep,
 			candidatesFunc: func() []string {
-				return discoverWorktreeRoots(scanRootFlag)
+				return discoverWorktreeRoots(scanRoot)
 			},
 		},
 		tracked:   map[string]*wtTrackState{},
 		seenCount: map[string]int{},
-	}
-
-	w.rebuildTracked(ctx)
-	log.Printf("watch-worktrees: tracking %d worktree(s) under %s", len(w.trackedRoots()), scanRootFlag)
-
-	ticker := time.NewTicker(discoveryInterval)
-	defer ticker.Stop()
-	w.round(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-daemon.StopChannel():
-			return nil
-		case <-ticker.C:
-			w.round(ctx)
-		}
 	}
 }
