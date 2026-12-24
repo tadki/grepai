@@ -32,8 +32,8 @@ func wtFTSPathFor(baselineSqlitePath string) string {
 }
 
 // worktreeFTSSyncer maintains worktrees_fts.sqlite from the dedicated
-// worktree chunk tables: a lightweight per-second digest over
-// grepai_worktree_chunks detects which scopes changed, and only changed
+// worktree tables: a per-second digest of chunk_version in
+// grepai_worktree_registry detects which scopes changed, and only changed
 // scopes are re-read and applied in small WAL transactions keyed by rowid
 // (§SEE-1808 D5). The digest is persisted inside the SQLite file so a restart
 // never triggers a full resync.
