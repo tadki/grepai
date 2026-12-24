@@ -140,7 +140,15 @@ func TestWorkspacePIDAndReadyFiles(t *testing.T) {
 // TestShowAndStopWorkspaceWatchStatus drives the status/stop surfaces over
 // PID files without touching any real watcher.
 func TestShowAndStopWorkspaceWatchStatus(t *testing.T) {
-	logDir := t.TempDir()
+	logDir, err := os.MkdirTemp("", "grepai-ws-status")
+	if err != nil {
+		t.Fatalf("mkdir log dir: %v", err)
+	}
+	t.Cleanup(func() {
+		// daemon PID files keep their lock handle open until process exit;
+		// windows cannot unlink an open file, so removal here is best-effort.
+		_ = os.RemoveAll(logDir)
+	})
 	_ = daemon.WriteWorkspacePIDFile(logDir, "status-ws")
 	defer daemon.RemoveWorkspacePIDFile(logDir, "status-ws")
 

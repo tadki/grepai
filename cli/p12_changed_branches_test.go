@@ -83,6 +83,7 @@ func seedGobRPGWorkspace(t *testing.T) (string, string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	base := filepath.Join(home, "rpg-projs")
 	emptyRoot := filepath.Join(base, "empty")
 	if err := os.MkdirAll(emptyRoot, 0o755); err != nil {
@@ -155,6 +156,7 @@ func TestRunWorkspaceWatchProjectFilterError(t *testing.T) {
 	resetWatchGlobals(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	wsCfg := config.DefaultWorkspaceConfig()
 	if err := wsCfg.AddWorkspace(config.Workspace{
 		Name: "filter-ws",

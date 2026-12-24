@@ -114,7 +114,11 @@ func TestCompleteProjectNames_should_return_project_names(t *testing.T) {
 	// Write workspace config to the expected location
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
 	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
 
 	if err := config.SaveWorkspaceConfig(wsCfg); err != nil {
 		t.Fatalf("failed to save test workspace config: %v", err)
@@ -158,7 +162,11 @@ func TestRefsProjectCompletion_should_return_workspace_projects(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
 	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
 
 	wsCfg := &config.WorkspaceConfig{
 		Version: 1,
@@ -202,7 +210,11 @@ func TestRPGCompletion_should_suggest_workspaces_and_projects(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
 	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
 
 	// Flag parsing during __complete binds the package-level rpg globals;
 	// restore them so later tests don't inherit a phantom --workspace.

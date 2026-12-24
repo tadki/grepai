@@ -47,6 +47,7 @@ func seedRPGProjectForMCP(t *testing.T, base, name, symbolName string) string {
 func TestTryLoadWorkspaceRPG_should_map_empty_sentinel_to_nil(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	base := t.TempDir()
 	emptyRoot := filepath.Join(base, "proj-empty")
 	if err := os.MkdirAll(emptyRoot, 0o755); err != nil {
@@ -79,6 +80,7 @@ func TestTryLoadWorkspaceRPG_should_map_empty_sentinel_to_nil(t *testing.T) {
 func TestTryLoadWorkspaceRPG_should_fail_clean_on_unknown_workspace(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	// With a configured workspace present, an unknown name must error rather
 	// than degrade to silent nil enrichment.
 	wsCfg := config.DefaultWorkspaceConfig()
@@ -175,6 +177,7 @@ func writeStaleGobIndex(t *testing.T, root string) {
 func TestTryLoadWorkspaceRPG_postgres_failure_should_surface_error(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	wsCfg := config.DefaultWorkspaceConfig()
 	if err := wsCfg.AddWorkspace(config.Workspace{
 		Name: "ws-pg-down",
@@ -213,6 +216,7 @@ func TestTryLoadWorkspaceRPG_postgres_failure_should_surface_error(t *testing.T)
 func TestTryLoadWorkspaceRPG_outdated_gob_should_not_map_to_nil(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	base := t.TempDir()
 	staleRoot := filepath.Join(base, "proj-stale")
 	if err := os.MkdirAll(staleRoot, 0o755); err != nil {

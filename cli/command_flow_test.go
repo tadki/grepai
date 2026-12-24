@@ -40,6 +40,7 @@ func flowEnv(t *testing.T) (projectRoot string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "flowproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)

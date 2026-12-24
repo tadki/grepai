@@ -61,10 +61,9 @@ func TestHandleRPGValidFilters(t *testing.T) {
 func TestHandleWorkspaceSearchGobBackend(t *testing.T) {
 	s := handlerEnv(t)
 	ctx := context.Background()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("homedir: %v", err)
-	}
+	// handlerEnv sandboxes HOME; os.UserHomeDir still resolves the real
+	// USERPROFILE on windows, so anchor this test to the sandboxed home.
+	home := os.Getenv("HOME")
 	base := filepath.Join(home, "ws-gob-search")
 	saveFlowWorkspaceConfig(t, config.Workspace{
 		Name:     "gob-ws",

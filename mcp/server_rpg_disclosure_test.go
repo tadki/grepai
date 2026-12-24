@@ -46,7 +46,9 @@ func seedDisclosureProject(t *testing.T, base, name, symbolName string) string {
 // payload with the scope disclosure when the project was picked implicitly,
 // and keeps the historical plain shape for an explicit project call.
 func TestRPGImplicitDisclosureInResponse(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	sandboxHome := t.TempDir()
+	t.Setenv("HOME", sandboxHome)
+	t.Setenv("USERPROFILE", sandboxHome)
 	base := t.TempDir()
 	emptyRoot := filepath.Join(base, "proj-empty")
 	if err := os.MkdirAll(emptyRoot, 0o755); err != nil {
@@ -155,7 +157,9 @@ func TestRPGImplicitDisclosureHelper(t *testing.T) {
 // TestRPGFetchExploreImplicitDisclosure extends the envelope contract to the
 // fetch and explore handlers.
 func TestRPGFetchExploreImplicitDisclosure(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	sandboxHome := t.TempDir()
+	t.Setenv("HOME", sandboxHome)
+	t.Setenv("USERPROFILE", sandboxHome)
 	base := t.TempDir()
 	dataRoot := seedDisclosureProject(t, base, "proj-solo", "fetchSolver")
 

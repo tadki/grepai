@@ -50,6 +50,7 @@ func seedChainSymbols(t *testing.T, root string) {
 func TestHandleTraceGraphDeepChain(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "chainproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -129,6 +130,7 @@ func TestHandleWorkspaceTraceOutputModes(t *testing.T) {
 func TestHandleRPGExploreDirections(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "direproj")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

@@ -66,6 +66,7 @@ func TestHandleIndexStatusMissingSymbolsProject(t *testing.T) {
 func TestHandleListProjectsWithCorruptConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.MkdirAll(filepath.Join(home, ".grepai"), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}

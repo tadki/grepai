@@ -71,9 +71,17 @@ func TestWTWatchWorktreesPIDLockAndRegistration(t *testing.T) {
 		t.Skip("subprocess PID-lock check disabled by WT_SKIP_SUBPROCESS_LOCK")
 	}
 
-	lockDir := filepath.Join(t.TempDir(), "watch-worktrees")
-	otherDir := filepath.Join(t.TempDir(), "baseline-logs")
-	readyPath := filepath.Join(t.TempDir(), "helper-ready")
+	// The final in-test WritePIDFile keeps its lock handle open until the
+	// process exits; windows cannot unlink such files during t.TempDir
+	// teardown, so these dirs use best-effort removal instead.
+	tmpBase, err := os.MkdirTemp("", "grepai-wt-pidlock")
+	if err != nil {
+		t.Fatalf("mkdir lock base: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+	lockDir := filepath.Join(tmpBase, "watch-worktrees")
+	otherDir := filepath.Join(tmpBase, "baseline-logs")
+	readyPath := filepath.Join(tmpBase, "helper-ready")
 
 	exe, err := os.Executable()
 	if err != nil {

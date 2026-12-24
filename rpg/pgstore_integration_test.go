@@ -59,6 +59,7 @@ func TestLoadWorkspaceRPG_postgres_selection(t *testing.T) {
 	// never touches project files locally).
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	wsCfg := config.DefaultWorkspaceConfig()
 	if cfgErr := wsCfg.AddWorkspace(config.Workspace{
 		Name: "ws_loadworkspace_test",
