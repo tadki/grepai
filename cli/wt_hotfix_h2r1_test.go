@@ -378,7 +378,7 @@ func TestWTSRegularPassFreshEditIndexedWhileBacklogQueued(t *testing.T) {
 	wtWriteFile(t, filepath.Join(fx.root, "fresh.go"), "package main\n\nfunc FreshWhileBacklogQueued() int { return 7 }\n")
 	wtSetMtime(t, filepath.Join(fx.root, "fresh.go"), time.Now())
 
-	stub.release <- struct{}{} // the single fresh edit's inline embed
+	stub.ReleaseOne() // the single fresh edit's inline embed
 	if err := runner.reconcile(ctx, fx.rootSlash); err != nil {
 		t.Fatalf("regular reconcile: %v", err)
 	}
@@ -393,9 +393,9 @@ func TestWTSRegularPassFreshEditIndexedWhileBacklogQueued(t *testing.T) {
 		}
 	}
 
-	stub.release <- struct{}{}
-	stub.release <- struct{}{}
-	stub.release <- struct{}{}
+	stub.ReleaseOne()
+	stub.ReleaseOne()
+	stub.ReleaseOne()
 	wtWaitCatchup(t, runner)
 	for i := 1; i <= 3; i++ {
 		name := "oldbacklog" + string(rune('0'+i)) + ".go"
