@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -319,6 +320,14 @@ func TestLoadRPGForScope_auto_should_degrade_to_local_gob_when_postgres_unreacha
 	scopeTestEnv(t, home)
 	base := t.TempDir()
 	root := seedRPGProject(t, base, "proj", "epsilon")
+	if runtime.GOOS == "windows" {
+		// t.TempDir hands out 8.3 short names while cwd resolution reports
+		// the long path; workspace ownership matching must see the same
+		// form or the silent local fallback (no degradation warning) runs.
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+	}
 	writeWorkspaceConfig(t, config.Workspace{
 		Name: "ws-pg",
 		Store: config.StoreConfig{
