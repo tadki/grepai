@@ -140,3 +140,56 @@ func TestWTSRegistryRearmRefreshesLastUsed(t *testing.T) {
 		}
 	}
 }
+
+// TestWTSRegistryVersionBumpNeverTouchesLifecycle pins the H1 single-statement
+// upsert semantics: writing chunks on an existing ready scope with a custom
+// last_used_at must keep state and last_used_at exactly as they are and bump
+// only chunk_version — a chunk write is never a lifecycle event.
+func TestWTSRegistryVersionBumpNeverTouchesLifecycle(t *testing.T) {
+	dsn := wtStoreTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const dims = 3
+	const ns = "wt-bump-keep-namespace"
+	root := "/tmp/see1808-bump-" + wtRandomSuffix(t)
+	st := wtStoreTestStore(t, ctx, dsn, root, dims, ns)
+
+	// An existing ready scope with a custom, old last_used_at.
+	custom := time.Now().Add(-72 * time.Hour).Truncate(time.Second)
+	if err := st.Registry().EnsureEntry(ctx, root, custom); err != nil {
+		t.Fatalf("EnsureEntry: %v", err)
+	}
+	if err := st.Registry().SetState(ctx, root, WorktreeStateReady, custom); err != nil {
+		t.Fatalf("SetState ready: %v", err)
+	}
+	if err := st.Registry().Touch(ctx, root, custom); err != nil {
+		t.Fatalf("set custom last_used_at: %v", err)
+	}
+	before, err := st.Registry().Get(ctx, root)
+	if err != nil || before == nil {
+		t.Fatalf("registry before write: entry=%v err=%v", before, err)
+	}
+
+	if err := st.SaveChunks(ctx, []Chunk{{
+		ID: root + "/src/a.go_0", FilePath: root + "/src/a.go", StartLine: 1, EndLine: 2,
+		Content: "bump keep probe", Vector: []float32{1, 0, 0},
+		Hash: "bump-hash", ContentHash: "bump-chash", UpdatedAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("SaveChunks: %v", err)
+	}
+
+	after, err := st.Registry().Get(ctx, root)
+	if err != nil || after == nil {
+		t.Fatalf("registry after write: entry=%v err=%v", after, err)
+	}
+	if after.State != WorktreeStateReady {
+		t.Fatalf("the chunk write must not change the state, got %q", after.State)
+	}
+	if !after.LastUsedAt.Equal(custom) {
+		t.Fatalf("the chunk write must not change last_used_at: before=%v after=%v", before.LastUsedAt, after.LastUsedAt)
+	}
+	if after.ChunkVersion != before.ChunkVersion+1 {
+		t.Fatalf("the chunk write must bump chunk_version by one: %d -> %d", before.ChunkVersion, after.ChunkVersion)
+	}
+}

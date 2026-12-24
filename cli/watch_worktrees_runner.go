@@ -26,6 +26,18 @@ type wtIndexRunner struct {
 	mu          sync.Mutex
 	registry    *store.WorktreeRegistry
 	registryErr error
+
+	// Dedicated catch-up executor (§SEE-1808 H1 goal 2): after a seed-fast
+	// ready, the diff IndexAll runs here — concurrency 1, separate from the
+	// watcher's regular reconcile slots — so a long delta embed never starves
+	// fresh worktrees of reconcile capacity. scopeBusy mutually excludes
+	// catch-up and regular reconcile on the same scope.
+	catchupOnce   sync.Once
+	catchupCh     chan string
+	catchupDone   chan string // one signal per finished catch-up (test observability)
+	scopeBusyMu   sync.Mutex
+	scopeBusy     map[string]bool
+	catchupQueued map[string]bool
 }
 
 // registryAccessor lazily opens one shared registry connection so the
@@ -164,7 +176,156 @@ func (r *wtIndexRunner) buildChunkerScanner(rootSlash string) (*indexer.Chunker,
 	return chunker, scanner, nil
 }
 
+// tryAcquireScope marks a scope busy so a catch-up task and a regular
+// reconcile can never run on it at the same time (§SEE-1808 H1 goal 2).
+func (r *wtIndexRunner) tryAcquireScope(rootSlash string) bool {
+	r.scopeBusyMu.Lock()
+	defer r.scopeBusyMu.Unlock()
+	if r.scopeBusy == nil {
+		r.scopeBusy = map[string]bool{}
+	}
+	if r.scopeBusy[rootSlash] {
+		return false
+	}
+	r.scopeBusy[rootSlash] = true
+	return true
+}
+
+func (r *wtIndexRunner) releaseScope(rootSlash string) {
+	r.scopeBusyMu.Lock()
+	delete(r.scopeBusy, rootSlash)
+	r.scopeBusyMu.Unlock()
+}
+
+// enqueueCatchup hands a scope to the dedicated catch-up executor. The
+// executor is started lazily on the first enqueue; a scope already queued or
+// running is not queued again.
+func (r *wtIndexRunner) enqueueCatchup(rootSlash string) {
+	if r.catchupCh == nil {
+		r.catchupCh = make(chan string, 256)
+	}
+	r.catchupOnce.Do(func() {
+		r.catchupDone = make(chan string, 64)
+		go func() {
+			for root := range r.catchupCh {
+				r.runCatchup(root)
+			}
+		}()
+	})
+	r.scopeBusyMu.Lock()
+	if r.catchupQueued == nil {
+		r.catchupQueued = map[string]bool{}
+	}
+	if r.catchupQueued[rootSlash] {
+		r.scopeBusyMu.Unlock()
+		return
+	}
+	r.catchupQueued[rootSlash] = true
+	r.scopeBusyMu.Unlock()
+
+	select {
+	case r.catchupCh <- rootSlash:
+	default:
+		// Queue full: forget the queued mark so a later enqueue retries.
+		r.scopeBusyMu.Lock()
+		delete(r.catchupQueued, rootSlash)
+		r.scopeBusyMu.Unlock()
+		log.Printf("watch-worktrees: catch-up queue full, %s will be reconciled by the regular cadence", rootSlash)
+	}
+}
+
+// runCatchup converges one scope's diff in the background. Errors are logged
+// only — the seeded index stays queryable — and a catch-up is never a "use":
+// last_used_at is untouched (§SEE-1808 H1 goal 2).
+func (r *wtIndexRunner) runCatchup(rootSlash string) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("watch-worktrees: catch-up %s panicked: %v", rootSlash, p)
+		}
+		r.scopeBusyMu.Lock()
+		delete(r.scopeBusy, rootSlash)
+		r.scopeBusyMu.Unlock()
+		if r.catchupDone != nil {
+			select {
+			case r.catchupDone <- rootSlash:
+			default:
+			}
+		}
+	}()
+	if !r.tryAcquireScope(rootSlash) {
+		// A regular reconcile holds the scope; it converges the same delta.
+		log.Printf("watch-worktrees: catch-up for %s skipped, regular reconcile holds the scope", rootSlash)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	r.catchUpWorktreeIndex(ctx, rootSlash)
+}
+
+// catchUpWorktreeIndex runs the existing hash-reconciliation IndexAll for a
+// scope whose seed made it queryable early: new/changed files are embedded,
+// deleted files removed, and the ready marker is rewritten on a clean round
+// (never deleted before it — the seeded index stays queryable throughout).
+func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash string) {
+	inner, err := r.openWorktreeStore(ctx, rootSlash)
+	if err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed to open store: %v", rootSlash, err)
+		return
+	}
+	defer func() { _ = inner.Close() }()
+
+	// A scope recycled while its catch-up sat in the queue must not be
+	// resurrected.
+	if state, err := inner.Registry().State(ctx, rootSlash); err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed to read registry state: %v", rootSlash, err)
+		return
+	} else if state == store.WorktreeStateRecycled {
+		log.Printf("watch-worktrees: catch-up %s skipped, scope is recycled", rootSlash)
+		return
+	}
+
+	emb, err := embedder.NewFromWorkspaceConfig(r.ws)
+	if err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed to create embedder: %v", rootSlash, err)
+		return
+	}
+	defer func() { _ = emb.Close() }()
+
+	chunker, scanner, err := r.buildChunkerScanner(rootSlash)
+	if err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed to build chunker/scanner: %v", rootSlash, err)
+		return
+	}
+
+	wtStore := newWorktreePrefixStore(inner, rootSlash, "workspace:"+r.ws.Name)
+	ready, err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner)
+	if err != nil {
+		log.Printf("watch-worktrees: catch-up %s failed (seeded index kept): %v", rootSlash, err)
+		return
+	}
+	if ready {
+		if err := inner.Registry().SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
+			log.Printf("watch-worktrees: catch-up %s failed to refresh ready state: %v", rootSlash, err)
+			return
+		}
+	}
+	log.Printf("watch-worktrees: catch-up converged %s (ready: %v)", rootSlash, ready)
+}
+
 func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
+	if !r.tryAcquireScope(rootSlash) {
+		// A background catch-up is converging this scope; nothing to do now,
+		// the regular cadence picks up whatever remains.
+		log.Printf("watch-worktrees: %s busy with catch-up, skipping reconcile", rootSlash)
+		return nil
+	}
+	released := false
+	defer func() {
+		if !released {
+			r.releaseScope(rootSlash)
+		}
+	}()
+
 	inner, err := r.openWorktreeStore(ctx, rootSlash)
 	if err != nil {
 		return err
@@ -209,28 +370,53 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	// inside Postgres copies the vectors verbatim (no network, no embedder),
 	// and the seeded document hashes make the indexer skip every unchanged
 	// file. The seeded marker keeps this a one-time cost per worktree.
-	if seeded, err := wtStore.GetDocument(ctx, wtSeededMarkerRel); err != nil {
+	seeded, err := wtStore.GetDocument(ctx, wtSeededMarkerRel)
+	if err != nil {
 		return fmt.Errorf("failed to check seed marker for %s: %w", rootSlash, err)
-	} else if seeded == nil {
-		if entry := r.origins.baselineProjectEntry(rootSlash); entry != nil {
-			prefix := r.ws.Name + "/" + entry.Name + "/"
-			chunkN, docN, seedErr := inner.SeedFromBaseline(ctx, "workspace:"+r.ws.Name, prefix)
-			if seedErr != nil {
-				return fmt.Errorf("failed to seed %s from baseline: %w", rootSlash, seedErr)
-			}
-			log.Printf("watch-worktrees: seeded %s from baseline prefix %s (%d chunks, %d docs)", rootSlash, prefix, chunkN, docN)
-			marker := store.Document{
-				Path:     wtSeededMarkerRel,
-				Hash:     wtSeededMarkerHash,
+	}
+	if seeded == nil && r.origins.baselineProjectEntry(rootSlash) != nil {
+		prefix := r.ws.Name + "/" + r.origins.baselineProjectEntry(rootSlash).Name + "/"
+		chunkN, docN, seedErr := inner.SeedFromBaseline(ctx, "workspace:"+r.ws.Name, prefix)
+		if seedErr != nil {
+			return fmt.Errorf("failed to seed %s from baseline: %w", rootSlash, seedErr)
+		}
+		log.Printf("watch-worktrees: seeded %s from baseline prefix %s (%d chunks, %d docs)", rootSlash, prefix, chunkN, docN)
+		marker := store.Document{
+			Path:     wtSeededMarkerRel,
+			Hash:     wtSeededMarkerHash,
+			ModTime:  time.Now(),
+			ChunkIDs: []string{},
+		}
+		if err := wtStore.SaveDocument(ctx, marker); err != nil {
+			return fmt.Errorf("failed to write seed marker for %s: %w", rootSlash, err)
+		}
+		// Fast ready (§SEE-1808 H1 goal 2): when the baseline had rows for
+		// this prefix, the copied corpus already matches the baseline exactly
+		// — release queries immediately and let the dedicated catch-up slot
+		// converge the diff (new/changed/deleted files) in the background.
+		// With an empty baseline prefix there is nothing to serve early, so
+		// the original path below applies: ready only after a clean IndexAll.
+		if chunkN > 0 {
+			readyMarker := store.Document{
+				Path:     wtReadyMarkerRel,
+				Hash:     wtReadyMarkerHash,
 				ModTime:  time.Now(),
 				ChunkIDs: []string{},
 			}
-			if err := wtStore.SaveDocument(ctx, marker); err != nil {
-				return fmt.Errorf("failed to write seed marker for %s: %w", rootSlash, err)
+			if err := wtStore.SaveDocument(ctx, readyMarker); err != nil {
+				return fmt.Errorf("failed to write worktree ready marker for %s: %w", rootSlash, err)
 			}
-		} else {
-			log.Printf("watch-worktrees: no baseline project matches %s origin, skipping seed", rootSlash)
+			if err := registry.SetState(ctx, rootSlash, store.WorktreeStateReady, time.Now()); err != nil {
+				return fmt.Errorf("failed to mark worktree %s ready: %w", rootSlash, err)
+			}
+			log.Printf("watch-worktrees: %s queryable after seed (%d chunks, %d docs); diff catch-up queued", rootSlash, chunkN, docN)
+			released = true
+			r.releaseScope(rootSlash)
+			r.enqueueCatchup(rootSlash)
+			return nil
 		}
+	} else if seeded == nil {
+		log.Printf("watch-worktrees: no baseline project matches %s origin, skipping seed", rootSlash)
 	}
 
 	ready, err := reconcileWorktreeIndex(ctx, wtStore, filepath.FromSlash(rootSlash), emb, chunker, scanner)

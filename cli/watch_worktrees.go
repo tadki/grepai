@@ -245,5 +245,7 @@ func newWTWatcher(ctx context.Context, ws *config.Workspace, scanRoot string,
 		},
 		tracked:   map[string]*wtTrackState{},
 		seenCount: map[string]int{},
+		inflight:  map[string]bool{},
+		sem:       make(chan struct{}, wtMaxConcurrent),
 	}
 }

@@ -127,16 +127,18 @@ func (s *WorktreePostgresStore) Registry() *WorktreeRegistry {
 
 // bumpChunkVersion records that this scope's chunk rows changed so the
 // lexical syncer's registry-digest (which never reads the chunk heap) picks
-// the scope up. Direct store writes without prior lifecycle contact also
-// create the registry row here, keeping "chunks exist ⇒ digest sees the
-// scope" invariant.
+// the scope up, in ONE round trip: the upsert creates the registry row for a
+// direct store write without prior lifecycle contact ("chunks exist ⇒ digest
+// sees the scope"), and for an existing row it touches only chunk_version and
+// updated_at — never state or last_used_at, which belong to the lifecycle.
 func (s *WorktreePostgresStore) bumpChunkVersion(ctx context.Context, projectID string) error {
-	if err := s.Registry().EnsureEntry(ctx, projectID, time.Now()); err != nil {
-		return err
-	}
 	_, err := s.pool.Exec(ctx,
-		fmt.Sprintf(`UPDATE %s SET chunk_version = chunk_version + 1, updated_at = $2 WHERE project_id = $1`, WorktreeRegistryTable),
-		projectID, time.Now(),
+		fmt.Sprintf(`INSERT INTO %s (project_id, state, last_used_at, updated_at, chunk_version)
+		VALUES ($1, $2, $3, $3, 1)
+		ON CONFLICT (project_id) DO UPDATE SET
+			chunk_version = %s.chunk_version + 1,
+			updated_at = $3`, WorktreeRegistryTable, WorktreeRegistryTable),
+		projectID, WorktreeStatePending, time.Now(),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to bump chunk version for %q: %w", projectID, err)

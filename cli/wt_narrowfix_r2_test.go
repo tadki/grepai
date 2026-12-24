@@ -27,6 +27,15 @@ func TestWTSLifecycleReconcileDoesNotCountAsUse(t *testing.T) {
 		t.Fatalf("first reconcile: %v", err)
 	}
 
+	// Serialize the seed-triggered catch-up first: production never recycles
+	// a scope mid-catch-up (a just-used scope cannot be 24h idle), so the
+	// artificial backdate below happens only after the catch-up converged.
+	select {
+	case <-runner.catchupDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the seed catch-up never finished")
+	}
+
 	// Backdate last_used far past the TTL, then run a steady reconcile round.
 	st, err := store.NewWorktreePostgresStore(ctx, dsn, fx.rootSlash, 3, ns)
 	if err != nil {
@@ -146,6 +155,7 @@ func TestWTSSchedulingDropsUnadoptableRows(t *testing.T) {
 
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background())
+	wtWaitReconciled(t, env, 1) // H1: dispatch is async (rootOk)
 
 	if env.registryStates[rootMissing] != "" || env.registryStates[rootForeign] != "" {
 		t.Fatalf("unadoptable pending rows must be dropped, states=%v", env.registryStates)
@@ -178,6 +188,7 @@ func TestWTSLifecycleRearmRefreshesLastUsed(t *testing.T) {
 	w := wtNewTestWatcher(scanRoot, env)
 	w.round(context.Background()) // sighting 1
 	w.round(context.Background()) // adoption: re-arm + rebuild dispatched
+	wtWaitReconciled(t, env, 1)   // H1: dispatch is async
 
 	if env.rearmed(root) != 1 {
 		t.Fatalf("the adoption of a task-reactivated recycled scope must re-arm it, rearms=%d", env.rearmed(root))
