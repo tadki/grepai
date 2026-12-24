@@ -92,7 +92,7 @@ func wtPGStore(t *testing.T, ctx context.Context, dsn, projectID string, dims in
 	return st
 }
 
-func wtSeedWorktreeRows(t *testing.T, ctx context.Context, st *store.PostgresStore, rootSlash string, files map[string]string) {
+func wtSeedWorktreeRows(t *testing.T, ctx context.Context, st *store.WorktreePostgresStore, rootSlash string, files map[string]string) {
 	t.Helper()
 	vec := []float32{1, 0, 0}
 	chunks := make([]store.Chunk, 0, len(files))
@@ -334,8 +334,17 @@ func TestWTWorktreeSearchNotReadyGating(t *testing.T) {
 
 	rootIndexing := scanRoot + "/see-a/workdir/repo-indexing"
 	rootEmpty := scanRoot + "/see-b/workdir/repo-empty"
-	st := wtPGStore(t, ctx, dsn, rootIndexing, 3, ns)
-	if err := st.SaveDocument(ctx, store.Document{
+	stIndexing, err := store.NewWorktreePostgresStore(ctx, dsn, rootIndexing, 3, ns)
+	if err != nil {
+		t.Fatalf("worktree store: %v", err)
+	}
+	defer stIndexing.Close()
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = stIndexing.DeleteProjectData(cctx, rootIndexing)
+	})
+	if err := stIndexing.SaveDocument(ctx, store.Document{
 		Path: rootIndexing + "/src/pending.go", Hash: "pending-hash", ChunkIDs: []string{"c1"},
 	}); err != nil {
 		t.Fatalf("seed indexing-phase document: %v", err)
@@ -393,8 +402,17 @@ func TestWTWorktreeSearchReadyResultsAndPushdown(t *testing.T) {
 
 	// The worktree directory does not exist on disk at all.
 	rootReady := scanRoot + "/see-r/workdir/repo-ready"
-	st := wtPGStore(t, ctx, dsn, rootReady, 3, ns)
-	wtSeedWorktreeRows(t, ctx, st, rootReady, map[string]string{
+	stReady, err := store.NewWorktreePostgresStore(ctx, dsn, rootReady, 3, ns)
+	if err != nil {
+		t.Fatalf("worktree store: %v", err)
+	}
+	defer stReady.Close()
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = stReady.DeleteProjectData(cctx, rootReady)
+	})
+	wtSeedWorktreeRows(t, ctx, stReady, rootReady, map[string]string{
 		"src/a.go":       "File: src/a.go\n\nalphaBravo ready unique function body",
 		"docs/readme.md": "File: docs/readme.md\n\nalphaBravo ready doc note",
 	})
@@ -524,7 +542,18 @@ func TestWTBaselineHandleSearchUnchangedWithoutWorktree(t *testing.T) {
 			t.Fatalf("baseline results must carry the Seed/ workspace prefix: %q", r.FilePath)
 		}
 	}
-	if results[0].Content != content {
-		t.Fatalf("baseline content must not be rewritten: got %q want %q", results[0].Content, content)
+	// Presence, not rank: the isolated database also holds rows from other
+	// tests whose vectors tie with this row's, so ordering is not stable.
+	found := false
+	for _, r := range results {
+		if r.FilePath == "Seed/proj/main.go" {
+			found = true
+			if r.Content != content {
+				t.Fatalf("baseline content must not be rewritten: got %q want %q", r.Content, content)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("the seeded baseline row must be returned: %+v", results)
 	}
 }

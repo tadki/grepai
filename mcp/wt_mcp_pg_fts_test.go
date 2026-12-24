@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/store"
 
@@ -55,14 +56,16 @@ func wtBuildFTSFile(t *testing.T, path string, rows []store.Chunk) {
 	}
 }
 
-// TestWTWorktreeMCPQueryIsolatedPGAndFts covers SEE-1801 §SPEC-011 end to end
-// through the real handler chain (handleSearch -> handleWorktreeSearch ->
-// NewPostgresStore -> NewSearcher -> EffectiveSearchConfig) against the
-// isolated Postgres, a local shared FTS5 SQLite and a local httptest embedder
-// stub: worktree A's hybrid recall stays inside A, worktree B stays inside B,
-// the baseline stays on Seed/ rows even with worktree rows in the shared
-// SQLite, and a recycled worktree is answered by the gate (tool error, no
-// searcher run) even though stale BM25 rows still sit in the SQLite file.
+// TestWTWorktreeMCPQueryIsolatedPGAndFts covers §SEE-1808 §SPEC-011 end to
+// end through the real handler chain (handleSearch -> handleWorktreeSearch ->
+// NewWorktreePostgresStore -> NewSearcher -> the dedicated lexical file)
+// against the isolated Postgres, per-scope dedicated tables, one shared WAL
+// worktrees_fts.sqlite and a local httptest embedder stub: worktree A's
+// hybrid recall stays inside A, worktree B stays inside B, the baseline query
+// keeps reading the baseline lexical file with Seed/ rows only, and a
+// recycled worktree is answered by the gate (tool error, no searcher run)
+// even though stale BM25 rows for it remain in the shared worktree lexical
+// file until the syncer cleans them.
 func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 	dsn := os.Getenv("GREPAI_POSTGRES_TEST_DSN")
 	if dsn == "" {
@@ -75,16 +78,16 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 	stub, embedCalls := wtEmbedStub(t)
 
 	tmp := t.TempDir()
-	sqlitePath := filepath.Join(tmp, "seed_fts.sqlite")
+	baselineFtsPath := filepath.Join(tmp, "seed_fts.sqlite")
 	ws := wtSaveSandboxWorkspace(t, "Seed", dsn, stub.URL, &config.HybridConfig{
 		Enabled:    true,
 		K:          60,
 		Backend:    config.HybridBackendFTS5,
-		SqlitePath: sqlitePath,
+		SqlitePath: baselineFtsPath,
 	})
 	ns := ws.Embedder.CacheNamespace()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	rootA := scanRoot + "/see-i/workdir/repo-a"
@@ -100,8 +103,12 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 		}
 	}
 
-	// Worktree A with a marker and its rows.
-	stA := wtPGStore(t, ctx, dsn, rootA, 3, ns)
+	// Worktree A with a marker and its rows in the dedicated tables.
+	stA, err := store.NewWorktreePostgresStore(ctx, dsn, rootA, 3, ns)
+	if err != nil {
+		t.Fatalf("worktree A store: %v", err)
+	}
+	defer stA.Close()
 	chunksA := []store.Chunk{
 		mkChunk(rootA+"/src/a.py_0", rootA+"/src/a.py", "File: "+rootA+"/src/a.py\n\ndeltaEcho worktree alpha function"),
 		mkChunk(rootA+"/docs/guide.md_0", rootA+"/docs/guide.md", "File: "+rootA+"/docs/guide.md\n\ndeltaEcho worktree alpha docs"),
@@ -117,9 +124,18 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 	if err := stA.SaveDocument(ctx, store.Document{Path: rootA + "/" + wtReadyMarkerRel, Hash: wtReadyMarkerHash, ModTime: time.Now(), ChunkIDs: []string{}}); err != nil {
 		t.Fatalf("seed A marker: %v", err)
 	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = stA.DeleteProjectData(cctx, rootA)
+	})
 
 	// Worktree B with same-named relative files.
-	stB := wtPGStore(t, ctx, dsn, rootB, 3, ns)
+	stB, err := store.NewWorktreePostgresStore(ctx, dsn, rootB, 3, ns)
+	if err != nil {
+		t.Fatalf("worktree B store: %v", err)
+	}
+	defer stB.Close()
 	chunksB := []store.Chunk{
 		mkChunk(rootB+"/src/a.py_0", rootB+"/src/a.py", "File: "+rootB+"/src/a.py\n\nfoxtrot sibling worktree body"),
 	}
@@ -134,11 +150,21 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 	if err := stB.SaveDocument(ctx, store.Document{Path: rootB + "/" + wtReadyMarkerRel, Hash: wtReadyMarkerHash, ModTime: time.Now(), ChunkIDs: []string{}}); err != nil {
 		t.Fatalf("seed B marker: %v", err)
 	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = stB.DeleteProjectData(cctx, rootB)
+	})
 
-	// Baseline Seed rows.
-	stSeed := wtPGStore(t, ctx, dsn, "workspace:Seed", 3, ns)
+	// Baseline Seed rows in the baseline tables (workspace:Seed), whose
+	// lexical rows live in the baseline seed_fts.sqlite.
+	stSeed, err := store.NewPostgresStore(ctx, dsn, "workspace:Seed", 3, ns)
+	if err != nil {
+		t.Fatalf("baseline store: %v", err)
+	}
+	defer stSeed.Close()
 	chunksSeed := []store.Chunk{
-		mkChunk("Seed/proj/main.go_0", "Seed/proj/main.go", "File: Seed/proj/main.go\n\nseed baseline hotel body"),
+		mkChunk("Seed/proj-wtiso/main.go_0", "Seed/proj-wtiso/main.go", "File: Seed/proj-wtiso/main.go\n\nseed baseline hotel body"),
 	}
 	if err := stSeed.SaveChunks(ctx, chunksSeed); err != nil {
 		t.Fatalf("seed baseline chunks: %v", err)
@@ -148,14 +174,31 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 			t.Fatalf("seed baseline document: %v", err)
 		}
 	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(cctx, dsn)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(cctx) }()
+		_, _ = conn.Exec(cctx, `DELETE FROM chunks WHERE project_id='workspace:Seed' AND hash LIKE 'Seed/proj-wtiso/%'`)
+		_, _ = conn.Exec(cctx, `DELETE FROM documents WHERE project_id='workspace:Seed' AND hash LIKE 'Seed/proj-wtiso/%'`)
+	})
 
-	// One shared SQLite holding every row — including rows for a worktree
-	// whose Postgres data is already gone (recycled residue).
-	wtBuildFTSFile(t, sqlitePath, append(append(append([]store.Chunk{}, chunksA...), chunksB...), chunksSeed...))
+	// The shared worktree lexical file holds A's and B's rows — plus stale
+	// residue for the already-recycled worktree (the syncer cleans such rows
+	// within seconds of the recycle; the gate must protect the window). The
+	// file is created by a test-owned syncer (never the process singleton).
+	wtFtsPath := wtFTSPathFor(baselineFtsPath)
+	syncer := wtFtsSyncerFor(t, ctx, dsn, wtFtsPath)
+	wtBuildFTSFile(t, wtFtsPath, append(append([]store.Chunk{}, chunksA...), chunksB...))
 	residueA := mkChunk(rootGone+"/src/stale.py_0", rootGone+"/src/stale.py", "File: "+rootGone+"/src/stale.py\n\nstale recycled residue")
-	wtBuildFTSFile(t, sqlitePath, []store.Chunk{residueA})
+	wtBuildFTSFile(t, wtFtsPath, []store.Chunk{residueA})
+	// The baseline lexical file holds only baseline rows.
+	wtBuildFTSFile(t, baselineFtsPath, chunksSeed)
 
-	s := &Server{workspaceName: "Seed"}
+	s := &Server{workspaceName: "Seed", wtFtsSyncer: syncer}
 
 	// Worktree A answers with A-only absolute paths.
 	res, err := s.handleSearch(ctx, toolReq("grepai_search", map[string]any{"query": "deltaEcho worktree alpha", "worktree": rootA, "limit": 10}))
@@ -206,7 +249,8 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 		}
 	}
 
-	// Baseline query without worktree stays on Seed/ rows.
+	// Baseline query without worktree stays on Seed/ rows read from the
+	// baseline lexical file.
 	res, err = s.handleSearch(ctx, toolReq("grepai_search", map[string]any{"query": "seed baseline hotel", "limit": 10}))
 	if err != nil {
 		t.Fatalf("handleSearch baseline: %v", err)
@@ -221,7 +265,8 @@ func TestWTWorktreeMCPQueryIsolatedPGAndFts(t *testing.T) {
 	}
 
 	// The recycled worktree is gated even though its BM25 residue remains in
-	// the shared SQLite: tool error, no searcher, no stale content.
+	// the shared worktree lexical file: tool error, no searcher, no stale
+	// content.
 	callsBefore := embedCalls.Load()
 	res, err = s.handleSearch(ctx, toolReq("grepai_search", map[string]any{"query": "stale recycled residue", "worktree": rootGone, "limit": 10}))
 	if err != nil {

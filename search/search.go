@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"log"
 	"sync"
 
 	"github.com/yoanbernabeu/grepai/config"
@@ -95,7 +96,13 @@ func (s *Searcher) hybridSearch(ctx context.Context, query string, queryVector [
 	}
 	textResults, err := lexical.Search(ctx, query, limit, pathPrefix)
 	if err != nil {
-		return nil, err
+		// A runtime lexical failure (e.g. SQLITE_BUSY or a lost index file)
+		// must never fail the whole search: the dense leg already has results,
+		// so return them and let the normal boost/dedup/truncate pipeline run.
+		// Init errors above stay loud — a missing/misconfigured index is a
+		// deployment bug, not a transient condition.
+		log.Printf("hybrid search: lexical leg failed, returning dense-only results: %v", err)
+		return vectorResults, nil
 	}
 
 	return FusionByKey(s.hybridCfg.EffectiveK(), limit, vectorResults, textResults), nil

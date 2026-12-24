@@ -146,6 +146,10 @@ func (f *fts5Lexical) queryFTS(ctx context.Context, match, pathPrefix string, li
 			},
 			Score: float32(-bm25), // larger-is-better normalization for the leg score
 		})
+		// bm25-ordered scan: once the prefix-scoped limit is full, later rows can only rank worse — stop here.
+		if len(results) >= limit {
+			break
+		}
 	}
 	return results, ftsRows.Err()
 }

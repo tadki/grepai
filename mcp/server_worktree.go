@@ -3,10 +3,12 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/yoanbernabeu/grepai/config"
@@ -196,11 +198,38 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		return mcp.NewToolResultError(fmt.Sprintf("worktree search requires the postgres backend; workspace %q uses %q", ws.Name, ws.Store.Backend)), nil
 	}
 
-	st, err := store.NewPostgresStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
+	st, err := store.NewWorktreePostgresStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to open worktree store: %v", err)), nil
 	}
 	defer st.Close()
+
+	// Lifecycle touch (§SEE-1808 D7/D8): a query is a "use". First contact
+	// registers the scope as pending (so watch-worktrees builds it), a
+	// recycled scope goes back to pending (the rebuild trigger), and an
+	// existing pending/ready scope just refreshes last_used_at so the 24-hour
+	// idle sweep keeps its hands off it. The pre-touch state decides the
+	// error token below: only a scope the system has never heard of — no
+	// registry row, no data — may answer worktree_not_indexed_or_recycled.
+	prevState, err := st.Registry().State(ctx, rootSlash)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to check worktree registry: %v", err)), nil
+	}
+	now := time.Now()
+	switch prevState {
+	case "":
+		if err := st.Registry().EnsureEntry(ctx, rootSlash, now); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to register worktree: %v", err)), nil
+		}
+	case store.WorktreeStateRecycled:
+		if err := st.Registry().SetState(ctx, rootSlash, store.WorktreeStatePending, now); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to re-arm worktree: %v", err)), nil
+		}
+	default:
+		if err := st.Registry().Touch(ctx, rootSlash, now); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to touch worktree: %v", err)), nil
+		}
+	}
 
 	// Status gate: without the ready marker nothing is searched, so stale
 	// BM25 rows in the shared SQLite can never leak out of a worktree that is
@@ -214,10 +243,26 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		if statErr != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("failed to check worktree index state: %v", statErr)), nil
 		}
-		if stats.TotalFiles > 0 || stats.TotalChunks > 0 {
+		if prevState != "" || stats.TotalFiles > 0 || stats.TotalChunks > 0 {
 			return mcp.NewToolResultError(fmt.Sprintf("worktree %s is still being indexed (%s); retry shortly", rootSlash, wtErrIndexing)), nil
 		}
 		return mcp.NewToolResultError(fmt.Sprintf("worktree %s has no index (%s); it was never built or its directory was removed", rootSlash, wtErrNotIndexed)), nil
+	}
+
+	// The lexical leg reads the shared worktree lexical file, not the
+	// baseline seed_fts.sqlite: one in-memory config copy re-points the fts5
+	// path (§SEE-1808 D4/D6). The embedded syncer that maintains the file is
+	// started lazily on this first query; if it cannot start the lexical leg
+	// degrades on the search layer instead of failing the query here.
+	sc := ws.EffectiveSearchConfig()
+	if sc.Hybrid.Enabled && sc.Hybrid.Backend == config.HybridBackendFTS5 && sc.Hybrid.SqlitePath != "" {
+		wtFtsPath := wtFTSPathFor(sc.Hybrid.SqlitePath)
+		if s.wtFtsSyncer == nil {
+			if _, syncErr := ensureWorktreeFTSSyncer(ws.Store.Postgres.DSN, wtFtsPath); syncErr != nil {
+				log.Printf("worktree lexical syncer unavailable for %s: %v", rootSlash, syncErr)
+			}
+		}
+		sc.Hybrid.SqlitePath = wtFtsPath
 	}
 
 	emb, err := s.createWorkspaceEmbedder(ws)
@@ -230,7 +275,7 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	searcher := search.NewSearcher(st, emb, ws.EffectiveSearchConfig())
+	searcher := search.NewSearcher(st, emb, sc)
 	results, err := searcher.Search(ctx, query, limit, pathPrefix)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
