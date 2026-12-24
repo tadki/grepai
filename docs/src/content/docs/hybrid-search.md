@@ -65,7 +65,7 @@ workspaces:
         sqlite_path: /home/<user>/.cache/grepai-hybrid/my-fullstack_fts.sqlite
 ```
 
-This section is read by every search of that workspace (`grepai_search` and `grepai search --workspace`), including `worktree` searches. With `backend: fts5`, an omitted `sqlite_path` resolves to `~/.cache/grepai-hybrid/<workspace>_fts.sqlite`; outside workspace mode, `.grepai/config.yaml` must set `sqlite_path` explicitly.
+This section is read by every search of that workspace (`grepai_search` and `grepai search --workspace`), including `worktree` searches — which reuse these settings but read their own SQLite file (see Worktree Lexical Index below). With `backend: fts5`, an omitted `sqlite_path` resolves to `~/.cache/grepai-hybrid/<workspace>_fts.sqlite`; outside workspace mode, `.grepai/config.yaml` must set `sqlite_path` explicitly.
 
 ## When to Enable
 
@@ -113,7 +113,17 @@ Ranks with real BM25 scores from a local SQLite FTS5 index instead of substring 
 - **BM25 ranking**: query terms are split on whitespace. Terms of 3 or more characters are matched against the FTS5 `trigram` index (each term as a quoted phrase, OR-joined) and ranked by SQLite's `bm25()`, best first. Trigram tokenization also makes CJK substrings searchable without a word segmenter.
 - **Short-term fallback**: terms shorter than 3 characters (for example 2-character CJK words) cannot match a trigram index. They fall back to the store's `SubstringSearch` (Postgres only; on stores without it they simply do not match), and duplicates are removed with the FTS ordering winning.
 - **Fusion**: the BM25 ranking is fused with the vector leg by the RRF formula below (`k` defaults to 60).
-- **Index upkeep**: grepai opens the SQLite index read-only and never writes to it. The BM25 index must be built and kept in sync with the store's `chunks` table by a maintenance sync task (the `hybrid_search` maintenance CLI: `index` for a full rebuild, `sync` for an incremental reconcile — for example the `com.litellm.grepai-hybrid-sync` job on the Seed deployment). Without that file the `fts5` search fails with `hybrid BM25 index not found`, and results are only as fresh as the last sync.
+- **Index upkeep**: grepai opens the SQLite index read-only and never writes to it. The BM25 index must be built and kept in sync with the store's `chunks` table by a maintenance sync task (the `hybrid_search` maintenance CLI: `index` for a full rebuild, `sync` for an incremental reconcile — for example the `com.litellm.grepai-hybrid-sync` job on the Seed deployment). Without that file the `fts5` search fails with `hybrid BM25 index not found`, and results are only as fresh as the last sync. This describes the baseline index only: worktree rows never enter the `chunks` table, and worktree searches read a separate file that `mcp-serve` maintains itself (see Worktree Lexical Index below).
+- **Lexical failure**: when the BM25 leg fails while a search runs (for example `SQLITE_BUSY` because the index file is locked), the search does not fail. It logs the error and returns the vector results on their own, which then go through the usual boost/dedup/truncate pipeline. A missing index file is not this case: the baseline search treats it as an error and fails as described above.
+
+### Worktree Lexical Index (`worktrees_fts.sqlite`)
+
+A `worktree` search uses the ranking described above — BM25 over the worktree lexical file, short terms through `SubstringSearch` over the worktree's own tables — but never reads the baseline SQLite index. The BM25 rows of all worktrees live in one separate file, `worktrees_fts.sqlite`, next to the baseline index (in the directory of `search.hybrid.sqlite_path`, so `~/.cache/grepai-hybrid/worktrees_fts.sqlite` when `sqlite_path` is omitted). Nothing needs to be added to `workspace.yaml` for it.
+
+- **Same table shape**: `chunks_fts` is created with the same statement as in the baseline index, including `tokenize='trigram'`, so trigram matching and `bm25()` ranking behave identically. The file is opened in WAL mode from the start, so writes do not block concurrent searches.
+- **Upkeep by `mcp-serve`**: no script or scheduled job maintains this file. The first worktree search that `grepai mcp-serve` serves starts a sync loop inside that process, which then runs once per second. Each pass compares a per-worktree `chunk_version` counter kept in `grepai_worktree_registry` and re-reads only the worktrees whose counter changed. Rows are deleted and rewritten through their SQLite `rowid`, in transactions of at most 500 rows, so a worktree's lexical rows normally follow its index data within seconds. When a worktree's index data is recycled, its lexical rows are removed the same way.
+- **Kept per worktree**: since every worktree shares the file, the BM25 query keeps only the rows under the worktree's path prefix and stops once it has `limit` of them.
+- **Degradation**: if `worktrees_fts.sqlite` does not exist yet (for example because the sync loop could not be started), or the BM25 leg fails during the query, the worktree search returns the vector results alone instead of failing.
 
 ### RRF Fusion
 

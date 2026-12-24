@@ -139,6 +139,52 @@ Arguments: {"query": "authentication flow", "worktree": "/abs/path/to/worktree",
 
 - The worktree is identified by its root path, not by the Worktree ID: the Worktree ID is the same for the main worktree and all linked worktrees, so it cannot tell them apart.
 - `file_path` values are absolute paths inside the worktree, and `path` is relative to the worktree root.
-- Each worktree's private index lives in the workspace store under the worktree root path as its project id, and is maintained by a separate `grepai watch-worktrees` process that reads the worktree files without writing into the worktree.
-- The index is recycled once the worktree directory is confirmed gone. A worktree that is still being indexed, or whose directory was removed, returns an error instead of results.
+- Each worktree's private index is maintained by a separate `grepai watch-worktrees` process that reads the worktree files without writing into the worktree. It is stored apart from the workspace baseline: chunks and documents go to dedicated tables (`grepai_worktree_chunks`, `grepai_worktree_documents`) in the workspace store's Postgres database — the same database as the baseline `chunks`/`documents` tables, which never receive worktree rows — and the lifecycle is tracked in `grepai_worktree_registry`. The worktree root path is the `project_id` in all three tables.
+- The BM25 rows of all worktrees go to one shared SQLite file, `worktrees_fts.sqlite`, in the directory of the workspace's baseline FTS5 index; worktree data never reaches the baseline index file (see [Hybrid Search](/grepai/hybrid-search/)). Both the tables and the SQLite file live on the workspace side, next to the baseline data (on the Seed deployment: the 210 host, which also runs `mcp-serve` and its sync loop for that file); the machine running `watch-worktrees` keeps no index files of its own.
 - Only `grepai_search` supports `worktree`; the other MCP tools keep answering from the regular index. See [MCP Integration](/grepai/mcp/) for the parameter details.
+
+#### Seeded from the Baseline
+
+A fresh worktree usually differs from its baseline project in only a few files, so `grepai watch-worktrees` does not index it from scratch. Before a worktree's first reconcile it copies the baseline project's chunks (vectors included) and documents into the worktree tables inside Postgres (`INSERT ... SELECT`): it takes the baseline rows under `<workspace>/<project>/` of the registered project whose git `origin` matches the worktree's, and rewrites the path prefix to the worktree root. The copy itself moves no vector over the network and does not call the embedding model. The indexer then skips every file whose content hash is unchanged and only processes added, modified and deleted files, which is what makes a new worktree searchable within seconds. If the baseline has no rows for that project, the seed copies nothing and the worktree is indexed in full.
+
+#### `grepai watch-worktrees` Flags
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `--workspace` | `Seed` | Workspace whose registered projects define the origin allow-list |
+| `--scan-root` | `/home/jerry/multica_workspaces` | Root directory scanned for Multica worktree workdirs |
+| `--discovery-interval` | `1s` | Tick cadence for discovering new worktree directories |
+| `--scan-interval` | `10s` | Reconciliation cadence for active worktrees |
+| `--idle-interval` | `5m0s` | Reconciliation cadence for worktrees whose task has ended |
+| `--idle-ttl` | `24h0m0s` | Recycle a worktree's index data after this much time without any use (query or active task), even if the directory still exists |
+| `--confirm-interval` | `5s` | Wait before re-checking a vanished worktree directory |
+| `--discovery-rounds` | `2` | Consecutive sightings required before adopting a new active worktree |
+| `--log-dir` | `<os log dir>/watch-worktrees` | Dedicated log directory for the single-instance PID lock |
+| `--prune-all` | `false` | Delete every non-workspace index under `--scan-root` once, then exit |
+
+The five duration flags must be positive; any other value is rejected before a database connection is made.
+
+#### Scheduling
+
+A single `watch-worktrees` process — single-instance through the PID lock in `--log-dir`, separate from the `grepai watch` lock — covers every worktree under `--scan-root`:
+
+1. A round runs every `--discovery-interval`. A new directory is adopted once it has been seen in `--discovery-rounds` consecutive rounds while its Multica task is active; its first index is built in the adopting round.
+2. An adopted worktree is reconciled every `--scan-interval` while its task is active, and every `--idle-interval` once the task has ended.
+3. Newly discovered worktrees and worktrees waiting for a (re)build are dispatched before the steady-state reconciliations, with at most 2 reconciliations running at the same time.
+
+Only directories whose git `origin` matches a project registered in the workspace are indexed; everything else under `--scan-root` is ignored.
+
+#### Lifecycle and Recycling
+
+A worktree's index lives as long as its directory exists. Two rules recycle it:
+
+- **Directory confirmed gone**: when the directory of a tracked worktree disappears, `watch-worktrees` waits `--confirm-interval` and checks again. Only a second confirmed absence recycles the index; a directory that is back keeps its index.
+- **Unused for `--idle-ttl`**: an index that nobody used for `--idle-ttl` (default 24h) is recycled whether or not its directory still exists. `watch-worktrees` checks for such indexes about once a minute.
+
+A use is a `grepai_search` query for that worktree, or an owning Multica task that is still active. Reconciling a worktree is not a use, so periodic reconciliation does not keep an unused index alive.
+
+Recycling deletes the worktree's chunks and documents. The directory rule also deletes its registry row, so a later query gets `worktree_not_indexed_or_recycled`; the idle rule keeps the row with the state `recycled`, so a later query gets `worktree_indexing`. In both cases, as long as its directory exists, the worktree is rebuilt automatically — seeded from the baseline again — when it is queried or its task becomes active again, and answers with results once the rebuild has finished without embedding errors. Its BM25 rows in `worktrees_fts.sqlite` are dropped by the `mcp-serve` sync loop shortly after; there is no separate cleanup step for them.
+
+#### Pruning
+
+`grepai watch-worktrees --prune-all` deletes, once and then exits, the complete index of every worktree whose root path lies under `--scan-root`: its rows in `grepai_worktree_chunks`, `grepai_worktree_documents` and `grepai_worktree_registry`. The baseline `chunks`/`documents` tables and the baseline FTS5 index are never touched, and an empty, relative or filesystem-root `--scan-root` is refused. The pruned worktrees' rows in `worktrees_fts.sqlite` are dropped by the `mcp-serve` sync loop afterwards.
