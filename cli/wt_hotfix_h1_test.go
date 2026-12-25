@@ -33,15 +33,18 @@ func TestWTSRoundDispatchNonBlocking(t *testing.T) {
 	env.origins[rootSlow] = "github.com/tadki/dev-forge"
 	env.allowed["github.com/tadki/dev-forge"] = true
 
-	// release gates every dispatched reconcile: it first records the root on
-	// started, then blocks until the test closes release.
+	// Each gate records the root on started, then blocks on its own release
+	// channel — so the test can free one worker slot while the other task
+	// stays blocked.
 	started := make(chan string, 16)
-	release := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	releaseNew := make(chan struct{})
+	t.Cleanup(func() { close(releaseSlow); close(releaseNew) })
 	env.mu.Lock()
 	env.appendGates = map[string]func(string){
 		rootSlow: func(root string) {
 			started <- root
-			<-release
+			<-releaseSlow
 		},
 	}
 	env.mu.Unlock()
@@ -70,7 +73,7 @@ func TestWTSRoundDispatchNonBlocking(t *testing.T) {
 	env.lockHeld[taskDirFor(rootNew)] = true
 	env.appendGates[rootNew] = func(root string) {
 		started <- root
-		<-release
+		<-releaseNew
 	}
 
 	drain := func() (slowStarts, newStarts int) {
@@ -110,6 +113,70 @@ func TestWTSRoundDispatchNonBlocking(t *testing.T) {
 		t.Fatalf("the blocked scope must never be re-entered while inflight, dispatches=%d", slowStartsTotal)
 	}
 
+	// Free rootNew's worker slot while rootSlow stays blocked: one token
+	// unblocks rootNew's gate and its task's deferred bookkeeping releases
+	// the slot. Wait (bounded) for exactly one worker slot to stay occupied —
+	// the semaphore length, unlike the inflight map, reflects the slot no
+	// matter which guard is in place.
+	releaseNew <- struct{}{}
+	releaseDeadline := time.Now().Add(5 * time.Second)
+	for {
+		occupied := len(w.sem)
+		if occupied == 1 {
+			break
+		}
+		if time.Now().After(releaseDeadline) {
+			t.Fatalf("rootNew's task never finished, occupied slots=%d", occupied)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Advance the fake clock past the idle cadence: rootSlow is due again
+	// while STILL inflight. On this first advanced tick rootNew's dispatch
+	// stamp ties with rootSlow's (both were written at the pre-advance fake
+	// time) and the path tie-break dispatches rootNew first, re-occupying the
+	// freed slot — free it again so the next tick's only due scope is
+	// rootSlow, whose re-entry is then prevented by the inflight guard alone:
+	// the dispatch-time stamp cannot hold it once the cadence has elapsed,
+	// and the semaphore has a free slot.
+	env.mu.Lock()
+	env.now = env.now.Add(6 * time.Minute)
+	env.mu.Unlock()
+	w.round(context.Background())
+	releaseNew <- struct{}{}
+	freeDeadline := time.Now().Add(5 * time.Second)
+	for {
+		occupied := len(w.sem)
+		if occupied == 1 {
+			break
+		}
+		if time.Now().After(freeDeadline) {
+			t.Fatalf("rootNew's re-dispatched task never finished, occupied slots=%d", occupied)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	w.round(context.Background())
+	// A broken guard dispatches asynchronously: collect everything that lands
+	// on started within a bounded window before asserting.
+	deadline := time.After(1 * time.Second)
+	for {
+		select {
+		case root := <-started:
+			if root == rootSlow {
+				slowStartsTotal++
+			}
+			if root == rootNew {
+				sawRootNew = true
+			}
+			continue
+		case <-deadline:
+		}
+		break
+	}
+	if slowStartsTotal != 1 {
+		t.Fatalf("a scope still inflight must not be re-entered even after its cadence elapsed and a slot is free, dispatches=%d", slowStartsTotal)
+	}
+
 	// rootNew must reach its debounce and get dispatched while rootSlow is
 	// still blocked: rounds 3+ provide the second sighting.
 	if !sawRootNew {
@@ -134,8 +201,6 @@ func TestWTSRoundDispatchNonBlocking(t *testing.T) {
 	if env.reconcileCount(rootSlow) != 1 {
 		t.Fatalf("the slow scope must have been dispatched exactly once, count=%d", env.reconcileCount(rootSlow))
 	}
-
-	close(release) // unblock the dispatched tasks so the test ends cleanly
 }
 
 // wtBlockingEmbedStub returns an Ollama-shaped stub whose handler signals
