@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/yoanbernabeu/grepai/store"
 )
 
@@ -266,25 +267,57 @@ func TestWTSRegularPassSeededDeltaIsBacklog(t *testing.T) {
 	}
 	seededDeltaFace(fxWin, winDelta)
 
-	// (ii) Product-recording face: a placeholder seed completion one hour in
-	// the past must be OVERRIDDEN by the product's own markSeedCompleted call
-	// during the seed — markSeedCompleted keeps the later timestamp. If that
-	// call disappears, the boundary collapses to the placeholder and the
-	// delta (ten seconds before the real seed completion) turns fresh and
-	// gets inlined. This kills the dropped markSeedCompleted mutation.
-	seedT0 := time.Now()
-	fxReal := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
+	// (ii) Product-recording face: the seed completion must be recorded by the
+	// product's own markSeedCompleted call during the seed, at a moment the
+	// checkout-written delta provably predates. The baseline chunks table is
+	// locked (ACCESS EXCLUSIVE, uncommitted transaction) before the reconcile
+	// starts, so the seed blocks inside SeedFromBaseline; the delta is then
+	// written while the seed is blocked, and the lock is held five seconds in
+	// total — the seed can only complete after the release, so its completion
+	// is guaranteed to sit several seconds after the delta's mtime. A correct
+	// boundary of seed-completion-minus-slack therefore makes the delta
+	// backlog, while a dropped markSeedCompleted call (or a dropped seedDone
+	// branch) collapses the boundary to the pass-start watermark — recorded
+	// before the delta existed — and turns the delta fresh. The lock enforces
+	// every ordering; the wait only sizes that guarantee, and no assertion
+	// depends on how fast the machine is.
+	lockT0 := time.Now()
+	fxLock := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
 	occupyCatchup()
-	wtWriteFile(t, filepath.Join(fxReal.root, "b.go"), wtFastContentBOld)
-	wtSetMtime(t, filepath.Join(fxReal.root, "b.go"), seedT0.Add(-2*time.Hour).Truncate(time.Second))
-	const realDelta = "realdelta"
-	wtWriteFile(t, filepath.Join(fxReal.root, realDelta+".go"), "package main\n\nfunc SeededRealDeltaBacklog() int { return 11 }\n")
-	wtSetMtime(t, filepath.Join(fxReal.root, realDelta+".go"), seedT0.Add(-10*time.Second))
-	runner.markSeedCompleted(fxReal.rootSlash, seedT0.Add(-time.Hour))
-	if err := runner.reconcile(ctx, fxReal.rootSlash); err != nil {
-		t.Fatalf("real seed reconcile: %v", err)
+	wtWriteFile(t, filepath.Join(fxLock.root, "b.go"), wtFastContentBOld)
+	wtSetMtime(t, filepath.Join(fxLock.root, "b.go"), lockT0.Add(-2*time.Hour).Truncate(time.Second))
+	lockConn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("lock connect: %v", err)
 	}
-	seededDeltaFace(fxReal, realDelta)
+	lockTx, err := lockConn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("lock begin: %v", err)
+	}
+	if _, err := lockTx.Exec(ctx, "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("lock table: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = lockTx.Rollback(ctx)
+		_ = lockConn.Close(ctx)
+	})
+	const lockDelta = "lockdelta"
+	doneLock := make(chan error, 1)
+	go func() { doneLock <- runner.reconcile(ctx, fxLock.rootSlash) }()
+	// The seed is now blocked inside SeedFromBaseline (the lock precedes the
+	// reconcile and beginPassWindow has already run): write the checkout
+	// delta, then hold the lock long enough that the seed completion lands
+	// seconds after the delta's mtime.
+	wtWriteFile(t, filepath.Join(fxLock.root, lockDelta+".go"), "package main\n\nfunc SeededLockDeltaBacklog() int { return 13 }\n")
+	wtSetMtime(t, filepath.Join(fxLock.root, lockDelta+".go"), time.Now())
+	time.Sleep(5 * time.Second)
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatalf("lock release: %v", err)
+	}
+	if err := <-doneLock; err != nil {
+		t.Fatalf("lock-gated seed reconcile: %v", err)
+	}
+	seededDeltaFace(fxLock, lockDelta)
 }
 
 // TestWTSRegularPassInlineEmbedBounded covers §SPEC-028: a hung embed during
