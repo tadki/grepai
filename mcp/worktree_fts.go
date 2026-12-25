@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -182,7 +183,7 @@ func (s *worktreeFTSSyncer) healWtFtsLedgerLocked(ctx context.Context) error {
 		return fmt.Errorf("failed to heal wt_fts_meta ledger in %s: %w", s.dbPath, err)
 	}
 	if removed, _ := res.RowsAffected(); removed > 0 {
-		log.Printf("worktree lexical syncer: healed wt_fts_meta ledger (generation %d): removed %d stale rows", wtFtsLedgerGeneration, removed)
+		log.Printf("worktree lexical syncer: healed wt_fts_meta ledger (generation %d): removed %s stale rows", wtFtsLedgerGeneration, strconv.FormatInt(removed, 10))
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO wt_fts_ledger (id, generation) VALUES (1, ?)
