@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -114,6 +115,21 @@ func (f *fts5Lexical) queryFTS(ctx context.Context, match, pathPrefix string, li
 	}
 	defer db.Close()
 
+	// The shared worktree lexical file carries the wt_fts_meta scope map:
+	// rank only the scope the prefix belongs to instead of every scope's
+	// matches in the whole library (§SEE-1812 H3 §SPEC-029). The baseline
+	// lexical file has no wt_fts_meta and keeps the global rank. A prefix no
+	// registered scope contains cannot have lexical rows under it — an empty
+	// scoped answer, not a library walk.
+	if scope, ok, err := fts5ScopeForPrefix(ctx, db, pathPrefix); err != nil {
+		return nil, err
+	} else if ok {
+		if scope == "" {
+			return nil, nil
+		}
+		return f.queryFTSScoped(ctx, db, match, pathPrefix, scope, limit)
+	}
+
 	// FTS5's bm25() ranks smaller-is-better; ASC puts the best first. Project
 	// and path filters run in Go: FTS5 virtual columns don't take LIKE/IN
 	// pushdown, and the columns are UNINDEXED by design.
@@ -152,6 +168,166 @@ func (f *fts5Lexical) queryFTS(ctx context.Context, match, pathPrefix string, li
 		}
 	}
 	return results, ftsRows.Err()
+}
+
+// fts5ScopeForPrefix resolves the worktree scope a search prefix belongs to.
+// Every lexical row of a scope lives under its project id (file paths are
+// <project_id>/…), so the scope is the nearest ancestor directory of the
+// prefix that is a registered scope; each candidate is answered by an indexed
+// point lookup, never a scan of the scope map. ok is false for the baseline
+// layout (no wt_fts_meta table) or an empty prefix — both keep the global
+// rank.
+func fts5ScopeForPrefix(ctx context.Context, db *sql.DB, pathPrefix string) (string, bool, error) {
+	if pathPrefix == "" {
+		return "", false, nil
+	}
+	var hasScopeMap bool
+	err := db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wt_fts_meta')`).Scan(&hasScopeMap)
+	if err != nil || !hasScopeMap {
+		// Baseline lexical file: no scope map, keep the global rank. An
+		// unreadable header surfaces through the global path instead.
+		return "", false, nil
+	}
+	candidate := strings.TrimSuffix(pathPrefix, "/")
+	for candidate != "" && candidate != "/" {
+		var exists bool
+		if err := db.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM wt_fts_meta WHERE project_id = ?)`, candidate).Scan(&exists); err != nil {
+			return "", false, fmt.Errorf("failed to look up lexical scope %q: %w", candidate, err)
+		}
+		if exists {
+			return candidate, true, nil
+		}
+		idx := strings.LastIndexByte(candidate, '/')
+		if idx <= 0 {
+			break
+		}
+		candidate = candidate[:idx]
+	}
+	// No registered scope contains the prefix, so no lexical row can live
+	// under it: answer an empty scoped result instead of walking the library.
+	return "", true, nil
+}
+
+// queryFTSScoped ranks one scope's matching rows in bm25 order and
+// point-fetches only the rows the prefix-filtered limit keeps. The scope's
+// lexical rowids come from wt_fts_meta (project-indexed) and coalesce into
+// contiguous ranges: FTS5 doclists are rowid-ordered, so a rowid-BETWEEN
+// constraint seeks straight into each range and scores only the rows inside
+// it, instead of walking and scoring every match in the whole shared library
+// (a rowid-IN/MATCH constraint shape makes the engine re-walk per row and is
+// pathological). bm25 values are row-local scores of the same table —
+// identical across range queries and to the global rank restricted to this
+// scope, whose rows are exactly the rows under the scope's prefix.
+func (f *fts5Lexical) queryFTSScoped(ctx context.Context, db *sql.DB, match, pathPrefix, scope string, limit int) ([]store.SearchResult, error) {
+	idRows, err := db.QueryContext(ctx, `SELECT rowid FROM wt_fts_meta WHERE project_id = ?`, scope)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list lexical rowids for %q: %w", scope, err)
+	}
+	var ids []int64
+	for idRows.Next() {
+		var id int64
+		if err := idRows.Scan(&id); err != nil {
+			idRows.Close()
+			return nil, fmt.Errorf("failed to scan lexical rowid for %q: %w", scope, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := idRows.Err(); err != nil {
+		idRows.Close()
+		return nil, fmt.Errorf("failed to iterate lexical rowids for %q: %w", scope, err)
+	}
+	idRows.Close()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	type ranked struct {
+		rowid int64
+		score float64
+	}
+	scored := make([]ranked, 0, len(ids))
+	for _, r := range coalesceFtsRowids(ids) {
+		rangeRows, err := db.QueryContext(ctx,
+			`SELECT chunks_fts.rowid, bm25(chunks_fts) FROM chunks_fts
+			 WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?`, match, r[0], r[1])
+		if err != nil {
+			return nil, fmt.Errorf("hybrid BM25 query failed: %w", err)
+		}
+		for rangeRows.Next() {
+			var rowid int64
+			var bm25 float64
+			if err := rangeRows.Scan(&rowid, &bm25); err != nil {
+				rangeRows.Close()
+				return nil, fmt.Errorf("failed to scan hybrid BM25 rank row: %w", err)
+			}
+			scored = append(scored, ranked{rowid: rowid, score: bm25})
+		}
+		if err := rangeRows.Err(); err != nil {
+			rangeRows.Close()
+			return nil, fmt.Errorf("failed to iterate hybrid BM25 rank rows: %w", err)
+		}
+		rangeRows.Close()
+	}
+	// A range query may answer rows beyond its bounds if the engine drops the
+	// rowid constraint from its plan; de-duplicate so multi-range scopes stay
+	// exact.
+	seen := make(map[int64]bool, len(scored))
+	unique := scored[:0]
+	for _, cand := range scored {
+		if seen[cand.rowid] {
+			continue
+		}
+		seen[cand.rowid] = true
+		unique = append(unique, cand)
+	}
+	scored = unique
+	sort.SliceStable(scored, func(i, j int) bool { return scored[i].score < scored[j].score })
+
+	var results []store.SearchResult
+	for _, cand := range scored {
+		var filePath, project, content string
+		var startLine, endLine int
+		if err := db.QueryRowContext(ctx,
+			`SELECT file_path, start_line, end_line, project, content FROM chunks_fts WHERE rowid = ?`, cand.rowid,
+		).Scan(&filePath, &startLine, &endLine, &project, &content); err != nil {
+			return nil, fmt.Errorf("failed to fetch hybrid BM25 row (rowid %d): %w", cand.rowid, err)
+		}
+		if pathPrefix != "" && !strings.HasPrefix(filePath, pathPrefix) {
+			continue
+		}
+		results = append(results, store.SearchResult{
+			Chunk: store.Chunk{
+				FilePath:  filePath,
+				StartLine: startLine,
+				EndLine:   endLine,
+				Content:   content,
+			},
+			Score: float32(-cand.score), // larger-is-better normalization for the leg score
+		})
+		// bm25-ordered scan: once the prefix-scoped limit is full, later rows can only rank worse — stop here.
+		if len(results) >= limit {
+			break
+		}
+	}
+	return results, nil
+}
+
+// coalesceFtsRowids folds a sorted rowid list into contiguous [lo, hi]
+// ranges, so the scoped search issues one seeked range query per run instead
+// of one statement per rowid.
+func coalesceFtsRowids(ids []int64) [][2]int64 {
+	ranges := make([][2]int64, 0, 8)
+	for _, id := range ids {
+		if n := len(ranges); n > 0 && id == ranges[n-1][1]+1 {
+			ranges[n-1][1] = id
+			continue
+		}
+		ranges = append(ranges, [2]int64{id, id})
+	}
+	return ranges
 }
 
 func (f *fts5Lexical) queryFallback(ctx context.Context, terms []string, pathPrefix string, limit int) ([]store.SearchResult, error) {
