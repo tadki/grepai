@@ -163,6 +163,128 @@ func TestWTSRegularPassSeededDeltaIsBacklog(t *testing.T) {
 			t.Fatalf("%s must be converged by the caught-up backlog pass", name)
 		}
 	}
+
+	// Strengthened §SPEC-027 face: a checkout-written delta whose mtime falls
+	// in the "seconds to a minute before the seed completion" window is
+	// BACKLOG while the catch-up slot is occupied — the regular pass inlines
+	// zero delta files and issues no embed request. Every time relation is an
+	// explicit file mtime plus a deterministic markSeedCompleted construction;
+	// there are no sleeps and no timing guesses.
+	//
+	// occupyCatchup parks the single catch-up worker inside another scope's
+	// embed so the subject scope's own catch-up stays queued (the seeded delta
+	// must still be unindexed when the regular pass runs).
+	occupyCatchup := func() {
+		t.Helper()
+		fxBusy := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
+		stBusy, err := store.NewWorktreePostgresStore(ctx, dsn, fxBusy.rootSlash, 3, ns)
+		if err != nil {
+			t.Fatalf("busy-scope store: %v", err)
+		}
+		defer stBusy.Close()
+		t.Cleanup(func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = stBusy.DeleteProjectData(cctx, fxBusy.rootSlash)
+		})
+		if err := runner.reconcile(ctx, fxBusy.rootSlash); err != nil {
+			t.Fatalf("busy-scope seed reconcile: %v", err)
+		}
+		if p := wtWaitEmbed(t, stub); !strings.Contains(p, "FastBetaChanged") {
+			t.Fatalf("the busy scope's catch-up embed expected, got %.60q", p)
+		}
+	}
+
+	// seededDeltaFace runs the regular pass over a just-seeded scope holding
+	// one delta file: the pass must return without issuing any embed and
+	// without indexing the delta; afterwards the queued catch-up (freed in
+	// order) converges the delta, proving it stayed backlog for the regular
+	// slot and became the catch-up's work.
+	seededDeltaFace := func(fxDelta *wtFastReadyFixture, deltaName string) {
+		t.Helper()
+		stDelta, err := store.NewWorktreePostgresStore(ctx, dsn, fxDelta.rootSlash, 3, ns)
+		if err != nil {
+			t.Fatalf("%s store: %v", deltaName, err)
+		}
+		defer stDelta.Close()
+		t.Cleanup(func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = stDelta.DeleteProjectData(cctx, fxDelta.rootSlash)
+		})
+		done := make(chan error, 1)
+		go func() { done <- runner.reconcile(ctx, fxDelta.rootSlash) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("regular reconcile over the seeded delta scope: %v", err)
+			}
+		case p := <-stub.entered:
+			t.Fatalf("the regular slot must not inline the seeded %s (the freshness boundary collapsed and it was treated as a fresh edit), got embed %.60q", deltaName, p)
+		case <-time.After(15 * time.Second):
+			t.Fatal("the regular pass over the seeded delta scope neither returned nor stayed embed-free")
+		}
+		if wtHasDoc(t, ctx, stDelta, fxDelta.rootSlash+"/"+deltaName+".go") {
+			t.Fatalf("the seeded delta %s must stay backlog, not be inlined by the regular slot", deltaName)
+		}
+		select {
+		case p := <-stub.entered:
+			t.Fatalf("no embed request may be issued for the seeded delta scope while the catch-up slot is busy, got %.60q", p)
+		default:
+		}
+		stub.ReleaseOne() // free the busy scope's catch-up
+		wtWaitCatchup(t, runner)
+		if p := wtWaitEmbed(t, stub); !strings.Contains(p, deltaName+".go") {
+			t.Fatalf("the queued catch-up's embed must be the seeded delta %s, got %.60q", deltaName, p)
+		}
+		stub.ReleaseOne() // let the delta embed through
+		wtWaitCatchup(t, runner)
+		if !wtHasDoc(t, ctx, stDelta, fxDelta.rootSlash+"/"+deltaName+".go") {
+			t.Fatalf("the seeded delta %s must be converged by the catch-up afterwards", deltaName)
+		}
+	}
+
+	// (i) Seed-completion boundary face: the delta's mtime is the anchor and
+	// the seed completion is recorded ten seconds after it — inside the
+	// "seconds to a minute" window. markSeedCompleted keeps the later
+	// timestamp, so the product's own in-seed call cannot move the boundary
+	// back before the delta. This kills the 2-second-slack mutation (with a
+	// one-minute slack the delta turns fresh) and the beginPassWindow
+	// seedDone mutation (the boundary falls back to the pass-start watermark,
+	// ~the anchor itself, so the delta turns fresh again).
+	winT0 := time.Now()
+	fxWin := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
+	occupyCatchup()
+	wtWriteFile(t, filepath.Join(fxWin.root, "b.go"), wtFastContentBOld)
+	wtSetMtime(t, filepath.Join(fxWin.root, "b.go"), winT0.Add(-2*time.Hour).Truncate(time.Second))
+	const winDelta = "windelta"
+	wtWriteFile(t, filepath.Join(fxWin.root, winDelta+".go"), "package main\n\nfunc SeededWinDeltaBacklog() int { return 7 }\n")
+	wtSetMtime(t, filepath.Join(fxWin.root, winDelta+".go"), winT0)
+	runner.markSeedCompleted(fxWin.rootSlash, winT0.Add(10*time.Second))
+	if err := runner.reconcile(ctx, fxWin.rootSlash); err != nil {
+		t.Fatalf("win seed reconcile: %v", err)
+	}
+	seededDeltaFace(fxWin, winDelta)
+
+	// (ii) Product-recording face: a placeholder seed completion one hour in
+	// the past must be OVERRIDDEN by the product's own markSeedCompleted call
+	// during the seed — markSeedCompleted keeps the later timestamp. If that
+	// call disappears, the boundary collapses to the placeholder and the
+	// delta (ten seconds before the real seed completion) turns fresh and
+	// gets inlined. This kills the dropped markSeedCompleted mutation.
+	seedT0 := time.Now()
+	fxReal := wtNewFastReadyFixture(t, ctx, dsn, stub.URL)
+	occupyCatchup()
+	wtWriteFile(t, filepath.Join(fxReal.root, "b.go"), wtFastContentBOld)
+	wtSetMtime(t, filepath.Join(fxReal.root, "b.go"), seedT0.Add(-2*time.Hour).Truncate(time.Second))
+	const realDelta = "realdelta"
+	wtWriteFile(t, filepath.Join(fxReal.root, realDelta+".go"), "package main\n\nfunc SeededRealDeltaBacklog() int { return 11 }\n")
+	wtSetMtime(t, filepath.Join(fxReal.root, realDelta+".go"), seedT0.Add(-10*time.Second))
+	runner.markSeedCompleted(fxReal.rootSlash, seedT0.Add(-time.Hour))
+	if err := runner.reconcile(ctx, fxReal.rootSlash); err != nil {
+		t.Fatalf("real seed reconcile: %v", err)
+	}
+	seededDeltaFace(fxReal, realDelta)
 }
 
 // TestWTSRegularPassInlineEmbedBounded covers §SPEC-028: a hung embed during

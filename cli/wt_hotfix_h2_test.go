@@ -495,6 +495,11 @@ func TestWTSReconcileParityWithIndexAll(t *testing.T) {
 		if len(docNew.ChunkIDs) != len(docUp.ChunkIDs) {
 			t.Fatalf("doc %s chunk_ids differ: %v vs %v", rel, docNew.ChunkIDs, docUp.ChunkIDs)
 		}
+		for i := range docUp.ChunkIDs {
+			if docNew.ChunkIDs[i] != docUp.ChunkIDs[i] {
+				t.Fatalf("doc %s chunk_ids[%d] differs: %q vs %q", rel, i, docNew.ChunkIDs[i], docUp.ChunkIDs[i])
+			}
+		}
 		chunksNew, err := stNew.GetChunksForFile(ctx, rootNew+"/"+rel)
 		if err != nil {
 			t.Fatalf("chunks new %s: %v", rel, err)
