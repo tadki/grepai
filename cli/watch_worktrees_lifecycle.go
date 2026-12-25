@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
@@ -125,26 +126,53 @@ func (w *wtWatcher) round(ctx context.Context) {
 
 // wtDueScope is one dispatch candidate for this round (§SEE-1808 H2
 // §SPEC-017): priority scopes (a freshly adopted worktree or a pending
-// scope) go before regular reconciles, and within the same priority the
+// scope) go before regular reconciles; among regular reconciles an active
+// worktree (its task is live, the fast cadence) goes before the idle herd's
+// steady state, so a fresh edit is never queued behind a whole round of
+// idle-scope reconciles (§SEE-1812 H4 §SPEC-032); within the same class the
 // scope that has gone longest without a reconcile is dispatched first.
 type wtDueScope struct {
 	root     string
 	priority bool
+	active   bool
 	since    time.Time
 }
 
-// sortDueScopes orders dispatch candidates: priority first, then oldest
-// last-reconcile time (zero = never), then root path for determinism.
+// sortDueScopes orders dispatch candidates: priority first, then active
+// before idle, then oldest last-reconcile time (zero = never), then root
+// path for determinism.
 func sortDueScopes(due []wtDueScope) {
 	sort.SliceStable(due, func(i, j int) bool {
 		if due[i].priority != due[j].priority {
 			return due[i].priority
+		}
+		if due[i].active != due[j].active {
+			return due[i].active
 		}
 		if !due[i].since.Equal(due[j].since) {
 			return due[i].since.Before(due[j].since)
 		}
 		return due[i].root < due[j].root
 	})
+}
+
+// wtIdleScopePhase returns a deterministic per-scope phase in
+// [-half, +half) with half = idleInterval/5. Idle scopes dispatched in the
+// same round — or adopted at the same restart instant — get distinct next-due
+// moments instead of a synchronized volley one idle interval later
+// (§SEE-1812 H4 §SPEC-032). The phase is symmetric around the cadence, so the
+// average idle cadence across scopes stays exactly idleInterval and never
+// gets denser; the window stays narrow enough that every idle scope is still
+// due inside the cadence's usual slack (an elapsed idle interval plus a
+// minute is always past the threshold).
+func wtIdleScopePhase(root string, idleInterval time.Duration) time.Duration {
+	if idleInterval <= 0 {
+		return 0
+	}
+	half := idleInterval / 5
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(root))
+	return time.Duration(h.Sum64()%uint64(2*half)) - half
 }
 
 // prepareRoundRegistryLocked reads the registry states once per round and
@@ -330,6 +358,12 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 			interval := w.idleInterval
 			if active {
 				interval = w.scanInterval
+			} else {
+				// Idle scopes carry a deterministic per-scope phase so a batch
+				// stamped at one instant does not come due together one idle
+				// interval later (§SEE-1812 H4 §SPEC-032); the phase is
+				// symmetric, so the average idle cadence stays idleInterval.
+				interval += wtIdleScopePhase(root, w.idleInterval)
 			}
 			if ts.lastReconcileAt.IsZero() || now.Sub(ts.lastReconcileAt) >= interval {
 				// Due — but do NOT stamp lastReconcileAt here: the stamp
@@ -339,6 +373,7 @@ func (w *wtWatcher) classifyRootsLocked(ctx context.Context, states map[string]s
 				due = append(due, wtDueScope{
 					root:     root,
 					priority: states[root] == store.WorktreeStatePending,
+					active:   active,
 					since:    ts.lastReconcileAt,
 				})
 			}
