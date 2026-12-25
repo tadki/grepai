@@ -694,8 +694,9 @@ func (s *WorktreePostgresStore) RecycleIdleProject(ctx context.Context, projectI
 // DO NOTHING): vectors move within the 210 database without crossing the
 // network or the embedder, and unchanged files later hash-match in
 // documents so the first reconcile only indexes real deltas. id / file_path /
-// path / chunk_ids keep the `<root>/` + relative-suffix shape the
-// worktreePrefixStore would have produced. Rows outside the baseline prefix
+// path keep the `<root>/` + relative-suffix shape the worktreePrefixStore
+// would have produced; chunk_ids keep the relative form `<rel>_<suffix>` of
+// documents the worktreePrefixStore writes. Rows outside the baseline prefix
 // are ignored; a prefix with no baseline rows is a silent no-op; re-seeding
 // conflicts on existing rows and writes nothing.
 func (s *WorktreePostgresStore) SeedFromBaseline(ctx context.Context, baselineProjectID, baselinePathPrefix string) (int64, int64, error) {
