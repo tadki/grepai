@@ -174,7 +174,9 @@ func TestWTSWorktreeChunksHaveContentCacheIndex(t *testing.T) {
 	}
 
 	// Reopen: the schema-ensure recreates the index from the current DDL.
-	_ = wtStoreTestStore(t, ctx, dsn, "/tmp/see1808-idx-probe-recreated", 3, "wt-index-namespace")
+	// The ensure runs once per process per (DSN, dimensions), so this reopen
+	// uses a different dimensions key to force it.
+	_ = wtStoreTestStore(t, ctx, dsn, "/tmp/see1808-idx-probe-recreated", 5, "wt-index-namespace")
 
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
