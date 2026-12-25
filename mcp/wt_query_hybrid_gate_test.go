@@ -17,16 +17,27 @@ import (
 )
 
 // wtInsertPhantomFTSRow writes one lexical row directly into the worktree
-// lexical file (no Postgres chunk behind it) through its own connection.
-func wtInsertPhantomFTSRow(t *testing.T, dbPath, filePath, content string) error {
+// lexical file (no Postgres chunk behind it) through its own connection,
+// together with its wt_fts_meta ledger row — the shape every live lexical row
+// has, so the scoped search path sees it too.
+func wtInsertPhantomFTSRow(t *testing.T, dbPath, projectID, filePath, content string) error {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	_, err = db.Exec(`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
-		VALUES (?, ?, 1, 4, ?, ?)`, filePath+"_0", filePath, filepath.Dir(filePath), content)
+	res, err := db.Exec(`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
+		VALUES (?, ?, 1, 4, ?, ?)`, filePath+"_0", filePath, projectID, content)
+	if err != nil {
+		return err
+	}
+	rowid, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO wt_fts_meta (chunk_key, project_id, rowid, sha)
+		VALUES (?, ?, ?, '')`, filePath+"_0", projectID, rowid)
 	return err
 }
 
@@ -361,7 +372,7 @@ func TestWTSQueryMCPHybridDenseBM25RRF(t *testing.T) {
 	// the fused output proves the BM25 leg ran against the dedicated lexical
 	// file inside the handler.
 	phantomPath := root + "/src/phantom.py"
-	if err := wtInsertPhantomFTSRow(t, wtFtsPath, phantomPath, "File: src/phantom.py\n\nphantomTerm lexical only body"); err != nil {
+	if err := wtInsertPhantomFTSRow(t, wtFtsPath, root, phantomPath, "File: src/phantom.py\n\nphantomTerm lexical only body"); err != nil {
 		t.Fatalf("insert phantom lexical row: %v", err)
 	}
 
