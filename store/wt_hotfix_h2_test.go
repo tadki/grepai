@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,51 @@ func TestWTSWorktreeChunksHaveContentCacheIndex(t *testing.T) {
 
 	// Opening a worktree store ensures the schema.
 	_ = wtStoreTestStore(t, ctx, dsn, "/tmp/see1808-idx-probe", 3, "wt-index-namespace")
+
+	// The DDL is CREATE INDEX IF NOT EXISTS: on a database reused across runs
+	// the index from an earlier binary would survive and mask what today's DDL
+	// actually produces. Drop any content-cache shaped index, then reopen the
+	// store so the schema-ensure must recreate it from scratch, and assert on
+	// that recreated definition.
+	dropConn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	dropRows, err := dropConn.Query(ctx,
+		`SELECT indexname, indexdef FROM pg_indexes
+		 WHERE schemaname = 'public' AND tablename = 'grepai_worktree_chunks'`)
+	if err != nil {
+		t.Fatalf("query pg_indexes: %v", err)
+	}
+	var dropName string
+	for dropRows.Next() {
+		var name, def string
+		if err := dropRows.Scan(&name, &def); err != nil {
+			t.Fatalf("scan index row: %v", err)
+		}
+		lower := strings.ToLower(def)
+		if strings.Contains(lower, "content_hash") &&
+			strings.Contains(lower, "embedding_cache_namespace") &&
+			strings.Contains(lower, "project_id") {
+			dropName = name
+		}
+	}
+	if err := dropRows.Err(); err != nil {
+		t.Fatalf("iterate indexes: %v", err)
+	}
+	dropRows.Close()
+	if dropName != "" {
+		if _, err := dropConn.Exec(ctx,
+			fmt.Sprintf("DROP INDEX IF EXISTS public.%s", pgx.Identifier{dropName}.Sanitize())); err != nil {
+			t.Fatalf("drop stale content-cache index %s: %v", dropName, err)
+		}
+	}
+	if err := dropConn.Close(ctx); err != nil {
+		t.Fatalf("close drop connection: %v", err)
+	}
+
+	// Reopen: the schema-ensure recreates the index from the current DDL.
+	_ = wtStoreTestStore(t, ctx, dsn, "/tmp/see1808-idx-probe-recreated", 3, "wt-index-namespace")
 
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
