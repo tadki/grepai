@@ -211,69 +211,55 @@ func fts5ScopeForPrefix(ctx context.Context, db *sql.DB, pathPrefix string) (str
 }
 
 // queryFTSScoped ranks one scope's matching rows in bm25 order and
-// point-fetches only the rows the prefix-filtered limit keeps. The scope's
-// lexical rowids come from wt_fts_meta (project-indexed) and coalesce into
-// contiguous ranges: FTS5 doclists are rowid-ordered, so a rowid-BETWEEN
-// constraint seeks straight into each range and scores only the rows inside
-// it, instead of walking and scoring every match in the whole shared library
-// (a rowid-IN/MATCH constraint shape makes the engine re-walk per row and is
-// pathological). bm25 values are row-local scores of the same table —
-// identical across range queries and to the global rank restricted to this
-// scope, whose rows are exactly the rows under the scope's prefix.
+// point-fetches only the rows the prefix filter keeps. ONE MATCH query spans
+// the scope's ledger rowid range [MIN, MAX]: the rowid-ordered doclist is
+// walked only inside that span instead of across the whole shared library,
+// and the rank reads rowid + score only — no content materialization, no
+// sorter. Splitting a fragmented scope into per-run range queries multiplies
+// the fixed MATCH setup cost (phrase doclist reads) by the run count — 982
+// runs measured 60× slower on the live library — and probing each walked row
+// against the ledger is worse still, so the scope's own rows are picked out
+// by the prefix filter at fetch time. bm25 values are row-local scores of the
+// same table, identical to the global rank restricted to this scope, whose
+// rows are exactly the rows under the scope's prefix.
 func (f *fts5Lexical) queryFTSScoped(ctx context.Context, db *sql.DB, match, pathPrefix, scope string, limit int) ([]store.SearchResult, error) {
-	idRows, err := db.QueryContext(ctx, `SELECT rowid FROM wt_fts_meta WHERE project_id = ?`, scope)
+	var lo, hi sql.NullInt64
+	if err := db.QueryRowContext(ctx,
+		`SELECT MIN(rowid), MAX(rowid) FROM wt_fts_meta WHERE project_id = ?`, scope).Scan(&lo, &hi); err != nil {
+		return nil, fmt.Errorf("failed to read lexical rowid span for %q: %w", scope, err)
+	}
+	if !lo.Valid {
+		return nil, nil // the scope holds no lexical rows
+	}
+
+	rankRows, err := db.QueryContext(ctx,
+		`SELECT chunks_fts.rowid, bm25(chunks_fts) FROM chunks_fts
+		 WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?`,
+		match, lo.Int64, hi.Int64)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list lexical rowids for %q: %w", scope, err)
+		return nil, fmt.Errorf("hybrid BM25 query failed: %w", err)
 	}
-	var ids []int64
-	for idRows.Next() {
-		var id int64
-		if err := idRows.Scan(&id); err != nil {
-			idRows.Close()
-			return nil, fmt.Errorf("failed to scan lexical rowid for %q: %w", scope, err)
-		}
-		ids = append(ids, id)
-	}
-	if err := idRows.Err(); err != nil {
-		idRows.Close()
-		return nil, fmt.Errorf("failed to iterate lexical rowids for %q: %w", scope, err)
-	}
-	idRows.Close()
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	defer rankRows.Close()
 
 	type ranked struct {
 		rowid int64
 		score float64
 	}
-	scored := make([]ranked, 0, len(ids))
-	for _, r := range coalesceFtsRowids(ids) {
-		rangeRows, err := db.QueryContext(ctx,
-			`SELECT chunks_fts.rowid, bm25(chunks_fts) FROM chunks_fts
-			 WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?`, match, r[0], r[1])
-		if err != nil {
-			return nil, fmt.Errorf("hybrid BM25 query failed: %w", err)
+	var scored []ranked
+	for rankRows.Next() {
+		var rowid int64
+		var bm25 float64
+		if err := rankRows.Scan(&rowid, &bm25); err != nil {
+			return nil, fmt.Errorf("failed to scan hybrid BM25 rank row: %w", err)
 		}
-		for rangeRows.Next() {
-			var rowid int64
-			var bm25 float64
-			if err := rangeRows.Scan(&rowid, &bm25); err != nil {
-				rangeRows.Close()
-				return nil, fmt.Errorf("failed to scan hybrid BM25 rank row: %w", err)
-			}
-			scored = append(scored, ranked{rowid: rowid, score: bm25})
-		}
-		if err := rangeRows.Err(); err != nil {
-			rangeRows.Close()
-			return nil, fmt.Errorf("failed to iterate hybrid BM25 rank rows: %w", err)
-		}
-		rangeRows.Close()
+		scored = append(scored, ranked{rowid: rowid, score: bm25})
 	}
-	// A range query may answer rows beyond its bounds if the engine drops the
-	// rowid constraint from its plan; de-duplicate so multi-range scopes stay
-	// exact.
+	if err := rankRows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate hybrid BM25 rank rows: %w", err)
+	}
+	rankRows.Close()
+	// The span query may answer rows beyond its bounds if the engine drops a
+	// constraint from its plan; de-duplicate so the ranked order stays exact.
 	seen := make(map[int64]bool, len(scored))
 	unique := scored[:0]
 	for _, cand := range scored {
@@ -313,21 +299,6 @@ func (f *fts5Lexical) queryFTSScoped(ctx context.Context, db *sql.DB, match, pat
 		}
 	}
 	return results, nil
-}
-
-// coalesceFtsRowids folds a sorted rowid list into contiguous [lo, hi]
-// ranges, so the scoped search issues one seeked range query per run instead
-// of one statement per rowid.
-func coalesceFtsRowids(ids []int64) [][2]int64 {
-	ranges := make([][2]int64, 0, 8)
-	for _, id := range ids {
-		if n := len(ranges); n > 0 && id == ranges[n-1][1]+1 {
-			ranges[n-1][1] = id
-			continue
-		}
-		ranges = append(ranges, [2]int64{id, id})
-	}
-	return ranges
 }
 
 func (f *fts5Lexical) queryFallback(ctx context.Context, terms []string, pathPrefix string, limit int) ([]store.SearchResult, error) {
