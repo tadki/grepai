@@ -256,18 +256,28 @@ func (r *wtIndexRunner) idleSweep(ctx context.Context) error {
 			log.Printf("watch-worktrees: idle recycle for %s deferred, index task in flight", id)
 			continue
 		}
-		inner, err := r.openWorktreeStore(ctx, id)
-		if err != nil {
-			r.releaseScope(id)
+		if err := r.recycleIdleScope(ctx, id, expiry, now); err != nil {
 			return err
 		}
-		err = inner.RecycleIdleProject(ctx, id, expiry, now)
-		_ = inner.Close()
-		r.releaseScope(id)
-		if err != nil {
-			return fmt.Errorf("failed to recycle idle worktree %s: %w", id, err)
-		}
 		log.Printf("watch-worktrees: recycled idle worktree %s (unused for %s)", id, r.idleTTL)
+	}
+	return nil
+}
+
+// recycleIdleScope recycles one idle scope while holding the scope mutex.
+// The flag is released via defer, so even a panic mid-recycle cannot strand
+// the scope as busy (§SPEC-020); on the normal return paths this is the same
+// release the caller used to do inline.
+func (r *wtIndexRunner) recycleIdleScope(ctx context.Context, id string, expiry, now time.Time) error {
+	defer r.releaseScope(id)
+	inner, err := r.openWorktreeStore(ctx, id)
+	if err != nil {
+		return err
+	}
+	err = inner.RecycleIdleProject(ctx, id, expiry, now)
+	_ = inner.Close()
+	if err != nil {
+		return fmt.Errorf("failed to recycle idle worktree %s: %w", id, err)
 	}
 	return nil
 }
@@ -397,6 +407,24 @@ func (r *wtIndexRunner) runCatchup(rootSlash string) {
 	r.catchUpWorktreeIndex(ctx, rootSlash)
 }
 
+// wtScopeGuard builds the guard both the catch-up and the regular reconcile
+// pass consult before every write and before the ready marker (§SPEC-020):
+// it reports false once the registry row is gone or recycled, or the
+// worktree directory has vanished.
+func wtScopeGuard(ctx context.Context, registry *store.WorktreeRegistry, rootSlash string) func() bool {
+	rootPath := filepath.FromSlash(rootSlash)
+	return func() bool {
+		current, err := registry.State(ctx, rootSlash)
+		if err != nil || current == "" || current == store.WorktreeStateRecycled {
+			return false
+		}
+		if _, err := os.Stat(rootPath); err != nil {
+			return false
+		}
+		return true
+	}
+}
+
 // catchUpWorktreeIndex converges a scope whose seed made it queryable
 // early: the rescanning per-file pass keeps new edits ahead of the backlog,
 // never deletes the ready marker before it, never touches last_used_at, and
@@ -443,16 +471,7 @@ func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash stri
 	}
 
 	rootPath := filepath.FromSlash(rootSlash)
-	guard := func() bool {
-		current, err := registry.State(ctx, rootSlash)
-		if err != nil || current == "" || current == store.WorktreeStateRecycled {
-			return false
-		}
-		if _, err := os.Stat(rootPath); err != nil {
-			return false
-		}
-		return true
-	}
+	guard := wtScopeGuard(ctx, registry, rootSlash)
 	if !guard() {
 		log.Printf("watch-worktrees: catch-up %s aborted, scope vanished before start", rootSlash)
 		return
@@ -612,16 +631,7 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	// worker slot for minutes.
 	maxFiles, maxDuration := r.regularPassBudget()
 	rootPath := filepath.FromSlash(rootSlash)
-	guard := func() bool {
-		current, err := registry.State(ctx, rootSlash)
-		if err != nil || current == "" || current == store.WorktreeStateRecycled {
-			return false
-		}
-		if _, err := os.Stat(rootPath); err != nil {
-			return false
-		}
-		return true
-	}
+	guard := wtScopeGuard(ctx, registry, rootSlash)
 	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{
 		maxFiles:      maxFiles,
 		maxDuration:   maxDuration,

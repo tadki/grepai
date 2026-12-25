@@ -217,7 +217,7 @@ func (c *embedBatchErrorCounter) EmbedBatches(ctx context.Context, batches []emb
 	return results, err
 }
 
-// wtErrorCountingEmbedder is what reconcileWorktreeIndex consumes: an
+// wtErrorCountingEmbedder is what runWorktreePass consumes: an
 // embedder that also reports how many of its calls failed this round.
 type wtErrorCountingEmbedder interface {
 	embedder.Embedder
@@ -325,7 +325,7 @@ type wtScanEntry struct {
 // wtScanTree diffs the tree against the cached summaries/deletions. It is the
 // pass's only scan primitive: metadata walk + (for new/changed files only)
 // ScanFile hashing, decisions made in memory from the summaries.
-func wtScanTree(ctx context.Context, wtStore store.VectorStore, scanner *indexer.Scanner, summaries map[string]store.DocumentSummary, cache map[string]wtScanEntry) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
+func wtScanTree(scanner *indexer.Scanner, summaries map[string]store.DocumentSummary, cache map[string]wtScanEntry) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
 	metas, _, err := scanner.ScanMetadata()
 	if err != nil {
 		return nil, nil, 0, 0, fmt.Errorf("failed to scan worktree: %w", err)
@@ -366,7 +366,10 @@ func wtScanTree(ctx context.Context, wtStore store.VectorStore, scanner *indexer
 		}
 		summary, hasDoc := summaries[meta.Path]
 		needs := !(hasDoc && summary.Hash == file.Hash && summary.ChunkCount > 0)
-		entry := wtScanEntry{size: meta.Size, mtime: meta.ModTime, needs: needs, file: *file}
+		entry := wtScanEntry{size: meta.Size, mtime: meta.ModTime, needs: needs}
+		if needs {
+			entry.file = *file
+		}
 		cache[meta.Path] = entry
 		if !needs {
 			skipped++
@@ -411,13 +414,30 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 		}
 		return false
 	}
+	// finishIndexFile applies one IndexFile outcome to the pass state: the
+	// file is marked processed for this pass regardless of the outcome (so
+	// zero-chunk files cannot loop, §SPEC-024), a successful embed updates
+	// the summary, and a failed one is only logged and left to the next pass.
+	finishIndexFile := func(file indexer.FileInfo, n int, indexErr error) {
+		entry := cache[file.Path]
+		entry.needs = false
+		cache[file.Path] = entry
+		if indexErr != nil {
+			log.Printf("Failed to index %s: %v", file.Path, indexErr)
+			return
+		}
+		if n > 0 {
+			summaries[file.Path] = store.DocumentSummary{Hash: file.Hash, ChunkCount: n}
+		}
+		res.indexed++
+	}
 
 	for {
 		if !allowed() {
 			res.aborted = true
 			break
 		}
-		candidates, deletions, scanned, skipped, scanErr := wtScanTree(ctx, wtStore, scanner, summaries, cache)
+		candidates, deletions, scanned, skipped, scanErr := wtScanTree(scanner, summaries, cache)
 		if scanErr != nil {
 			return res, scanErr
 		}
@@ -460,17 +480,7 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			}
 			target := candidates[0]
 			n, indexErr := idx.IndexFile(ctx, target.file)
-			entry := cache[target.file.Path]
-			entry.needs = false // processed for this pass regardless of outcome
-			cache[target.file.Path] = entry
-			if indexErr != nil {
-				log.Printf("Failed to index %s: %v", target.file.Path, indexErr)
-				continue
-			}
-			if n > 0 {
-				summaries[target.file.Path] = store.DocumentSummary{Hash: target.file.Hash, ChunkCount: n}
-			}
-			res.indexed++
+			finishIndexFile(target.file, n, indexErr)
 			continue
 		}
 
@@ -500,17 +510,7 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			}
 			n, indexErr := idx.IndexFile(indexCtx, c.file)
 			cancelIndex()
-			entry := cache[c.file.Path]
-			entry.needs = false
-			cache[c.file.Path] = entry
-			if indexErr != nil {
-				log.Printf("Failed to index %s: %v", c.file.Path, indexErr)
-				continue
-			}
-			if n > 0 {
-				summaries[c.file.Path] = store.DocumentSummary{Hash: c.file.Hash, ChunkCount: n}
-			}
-			res.indexed++
+			finishIndexFile(c.file, n, indexErr)
 		}
 		res.remaining = len(candidates) - res.indexed
 		if res.remaining < 0 {
@@ -541,23 +541,4 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 	log.Printf("watch-worktrees: reconcile pass %s scanned=%d indexed=%d deleted=%d skipped=%d remaining=%d aborted=%v elapsed=%s",
 		filepath.ToSlash(rootPath), res.scanned, res.indexed, res.deleted, res.skipped, res.remaining, res.aborted, time.Since(start).Round(time.Millisecond))
 	return res, nil
-}
-
-// reconcileWorktreeIndex runs one unbounded zero-watermark indexing pass for
-// a single worktree (the legacy whole-pass entry point used by existing
-// flows): the ready marker is (re)written only when the pass converged
-// without any embedding error. The marker is deliberately NOT deleted up
-// front — a steady reconcile keeps it in place so queries keep answering
-// from the existing index while the round runs, and a failed round never
-// downgrades an already-ready worktree to "indexing". It reports whether
-// the marker was (re)written.
-func reconcileWorktreeIndex(ctx context.Context, wtStore store.VectorStore, rootPath string, emb embedder.Embedder, chunker *indexer.Chunker, scanner *indexer.Scanner) (bool, error) {
-	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{})
-	if err != nil {
-		return false, err
-	}
-	if res.remaining > 0 || res.aborted {
-		return false, nil
-	}
-	return res.ready, nil
 }
