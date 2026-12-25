@@ -172,6 +172,7 @@ func wtIdleScopePhase(root string, idleInterval time.Duration) time.Duration {
 	half := idleInterval / 5
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(root))
+	//nolint:gosec // G115: idleInterval is a validated positive duration, so 2*half is a small non-negative int64.
 	return time.Duration(h.Sum64()%uint64(2*half)) - half
 }
 
