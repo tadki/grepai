@@ -140,12 +140,15 @@ Arguments: {"query": "authentication flow", "worktree": "/abs/path/to/worktree",
 - The worktree is identified by its root path, not by the Worktree ID: the Worktree ID is the same for the main worktree and all linked worktrees, so it cannot tell them apart.
 - `file_path` values are absolute paths inside the worktree, and `path` is relative to the worktree root.
 - Each worktree's private index is maintained by a separate `grepai watch-worktrees` process that reads the worktree files without writing into the worktree. It is stored apart from the workspace baseline: chunks and documents go to dedicated tables (`grepai_worktree_chunks`, `grepai_worktree_documents`) in the workspace store's Postgres database — the same database as the baseline `chunks`/`documents` tables, which never receive worktree rows — and the lifecycle is tracked in `grepai_worktree_registry`. The worktree root path is the `project_id` in all three tables.
+- The rows have the same shape as rows written by the indexer: a chunk's `id` and `file_path` carry the worktree root prefix, and a document's `chunk_ids` keep the relative form `<relative path>_<suffix>` — for the rows the seed copies too. `grepai_worktree_chunks` has the same partial index as the baseline `chunks` table, `(project_id, content_hash, embedding_cache_namespace) WHERE content_hash != ''`, so a lookup that reuses an embedding by content hash does not scan a whole worktree.
 - The BM25 rows of all worktrees go to one shared SQLite file, `worktrees_fts.sqlite`, in the directory of the workspace's baseline FTS5 index; worktree data never reaches the baseline index file (see [Hybrid Search](/grepai/hybrid-search/)). Both the tables and the SQLite file live on the workspace side, next to the baseline data (on the Seed deployment: the 210 host, which also runs `mcp-serve` and its sync loop for that file); the machine running `watch-worktrees` keeps no index files of its own.
 - Only `grepai_search` supports `worktree`; the other MCP tools keep answering from the regular index. See [MCP Integration](/grepai/mcp/) for the parameter details.
 
 #### Seeded from the Baseline
 
 A fresh worktree usually differs from its baseline project in only a few files, so `grepai watch-worktrees` does not index it from scratch. Before a worktree's first reconcile it copies the baseline project's chunks (vectors included) and documents into the worktree tables inside Postgres (`INSERT ... SELECT`): it takes the baseline rows under `<workspace>/<project>/` of the registered project whose git `origin` matches the worktree's, and rewrites the path prefix to the worktree root. The copy itself moves no vector over the network and does not call the embedding model. The indexer then skips every file whose content hash is unchanged and only processes added, modified and deleted files, which is what makes a new worktree searchable within seconds. If the baseline has no rows for that project, the seed copies nothing and the worktree is indexed in full.
+
+A new worktree does not wait for those files to be indexed. When the seed has copied at least one chunk, `watch-worktrees` marks the index ready as soon as the seed has finished — the copied data already matches the baseline — and `grepai_search` answers from it. The files that differ from the baseline (added, modified or deleted in the worktree) are then caught up in the background, as described under Background Catch-up below. Until that catch-up has processed a file, results for it still reflect the baseline: a file changed or deleted in the worktree can still be returned with its baseline content, and a file added in the worktree is not found yet. When the seed copies nothing, there is no data to serve early, and the index becomes ready only once the worktree's files have been indexed without embedding errors.
 
 #### `grepai watch-worktrees` Flags
 
@@ -171,8 +174,19 @@ A single `watch-worktrees` process — single-instance through the PID lock in `
 1. A round runs every `--discovery-interval`. A new directory is adopted once it has been seen in `--discovery-rounds` consecutive rounds while its Multica task is active; its first index is built in the adopting round.
 2. An adopted worktree is reconciled every `--scan-interval` while its task is active, and every `--idle-interval` once the task has ended.
 3. Newly discovered worktrees and worktrees waiting for a (re)build are dispatched before the steady-state reconciliations, with at most 2 reconciliations running at the same time.
+4. Dispatching never waits for a running reconciliation. A worktree is due again once `--scan-interval` (or `--idle-interval`) has elapsed since its last reconciliation was dispatched, so the interval is measured from the dispatch, not from the completion. Due worktrees that find no free slot stay due and are dispatched in the next round as soon as a slot frees up; they do not have to wait for another interval. Within the same priority, the worktree that has gone longest without a reconciliation is dispatched first.
 
 Only directories whose git `origin` matches a project registered in the workspace are indexed; everything else under `--scan-root` is ignored.
+
+#### Background Catch-up
+
+Indexing the files that differ from the baseline can mean many embedding calls, so `watch-worktrees` keeps that work off the reconciliation slots above. The catch-up runs on an executor of its own — one background task at a time, beside the 2 reconciliation slots and not counted against them — and follows these rules:
+
+- **One writer per worktree**: a catch-up task and a regular reconciliation never run on the same worktree at the same time. A catch-up that comes up while a reconciliation holds the worktree is skipped, and a reconciliation that falls due while a catch-up holds it is skipped too; a later pass picks up whatever is left.
+- **Queued at most once**: a worktree with a catch-up queued or running is not queued again. Once its catch-up task has ended — finished, skipped, failed or out of time — it can be queued again.
+- **Newest edits first**: a catch-up indexes one file at a time and rescans the tree between files, always taking the file that was modified most recently. A file created or modified while the catch-up is running is therefore indexed ahead of the remaining backlog.
+- **Bounded regular reconciliations**: a regular reconciliation loads the worktree's document hashes in one query and indexes only *fresh edits* itself, meaning files modified at or after the worktree's freshness watermark: the later of the start of its previous regular reconciliation and the moment its seed completed (the `watch-worktrees` start time when it is first seen after a restart), less 2 seconds. It starts no further file once it has indexed 8 files or 5 seconds have passed since the pass began, and it gives up on a single file whose indexing takes more than 5 seconds; these three limits are fixed values, not flags. Any other changed file, including the files a fresh checkout differs in, is left to the catch-up executor, so a long backlog never occupies a reconciliation slot. A file whose embedding runs out of time is left to the catch-up as well and is not searchable until a later pass has indexed it. A file deleted from the worktree needs no embedding and is removed by whichever pass sees it first.
+- **Time limit**: one catch-up run is given at most 30 minutes. Files it could not finish are handed to a later run by the worktree's next regular reconciliation.
 
 #### Lifecycle and Recycling
 
@@ -184,6 +198,18 @@ A worktree's index lives as long as its directory exists. Two rules recycle it:
 A use is a `grepai_search` query for that worktree, or an owning Multica task that is still active. Reconciling a worktree is not a use, so periodic reconciliation does not keep an unused index alive.
 
 Recycling deletes the worktree's chunks and documents. The directory rule also deletes its registry row, so a later query gets `worktree_not_indexed_or_recycled`; the idle rule keeps the row with the state `recycled`, so a later query gets `worktree_indexing`. In both cases, as long as its directory exists, the worktree is rebuilt automatically — seeded from the baseline again — when it is queried or its task becomes active again, and answers with results once the rebuild has finished without embedding errors. Its BM25 rows in `worktrees_fts.sqlite` are dropped by the `mcp-serve` sync loop shortly after; there is no separate cleanup step for them.
+
+Recycling is mutually exclusive with indexing. While a reconciliation or a catch-up task is running on a worktree, a recycle due for it is deferred: the directory rule is retried in the next round, the idle rule in the next sweep. Once a worktree has been recycled, or its directory is confirmed gone, it stays that way until a query or an active task asks for it again — a background task that was queued or running for it stops without writing chunks, documents or the ready marker, so a query keeps getting `worktree_indexing` or `worktree_not_indexed_or_recycled` rather than results from a half-built index. A rebuild starts with the seed again, so a rebuilt worktree answers queries as soon as the seed has finished and catches up its differing files in the background, just like a new one.
+
+#### Log Output
+
+Each reconciliation pass — a regular reconciliation or a catch-up — logs one summary line when it finishes:
+
+```text
+watch-worktrees: reconcile pass <root> scanned=<n> indexed=<n> deleted=<n> skipped=<n> remaining=<n> aborted=<false|true> elapsed=<duration>
+```
+
+`scanned` is the number of files seen by the tree scan, `skipped` the files it left untouched (unchanged since they were last indexed, or already handled in this pass), `indexed` and `deleted` the files the pass indexed and removed, `remaining` the changed files the pass did not get to, `aborted` whether it stopped because the worktree vanished or was recycled, and `elapsed` its wall time. A regular reconciliation logs `handed <n> file(s) to catch-up` right before it hands its `remaining` files over. A reconciliation that releases a worktree right after its seed logs `queryable after seed (<n> chunks, <n> docs); diff catch-up queued` instead of a summary line; the catch-up that follows then logs its own summary line.
 
 #### Pruning
 
