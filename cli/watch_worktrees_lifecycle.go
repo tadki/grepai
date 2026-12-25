@@ -34,9 +34,10 @@ type wtEnv struct {
 	idleSweepFunc      func(ctx context.Context) error
 }
 
-// wtTrackState is the per-worktree bookkeeping: the last completed reconcile
-// time drives the active/idle cadence, and missingObserved is the first half
-// of the two-step directory-vanished confirmation.
+// wtTrackState is the per-worktree bookkeeping: the time the last reconcile
+// was dispatched (stamped when a worker slot is taken, not when the task
+// completes) drives the active/idle cadence, and missingObserved is the
+// first half of the two-step directory-vanished confirmation.
 type wtTrackState struct {
 	lastReconcileAt time.Time
 	missingObserved bool

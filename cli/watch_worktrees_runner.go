@@ -30,10 +30,11 @@ type wtIndexRunner struct {
 	registryErr error
 
 	// Dedicated catch-up executor (§SEE-1808 H1 goal 2): after a seed-fast
-	// ready, the diff IndexAll runs here — concurrency 1, separate from the
-	// watcher's regular reconcile slots — so a long delta embed never starves
-	// fresh worktrees of reconcile capacity. scopeBusy mutually excludes
-	// catch-up and regular reconcile on the same scope.
+	// ready, the diff catch-up runs here — the per-file pass in
+	// catchUpWorktreeIndex, not an IndexAll — with concurrency 1, separate
+	// from the watcher's regular reconcile slots, so a long delta embed never
+	// starves fresh worktrees of reconcile capacity. scopeBusy mutually
+	// excludes catch-up and regular reconcile on the same scope.
 	catchupOnce   sync.Once
 	catchupCh     chan string
 	catchupDone   chan string // one signal per finished catch-up (test observability)
@@ -600,7 +601,9 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		// — release queries immediately and let the dedicated catch-up slot
 		// converge the diff (new/changed/deleted files) in the background.
 		// With an empty baseline prefix there is nothing to serve early, so
-		// the original path below applies: ready only after a clean IndexAll.
+		// the bounded pass below applies: ready only once that pass, or the
+		// catch-up it hands off to, has indexed the whole tree without
+		// embedding errors.
 		if chunkN > 0 {
 			readyMarker := store.Document{
 				Path:     wtReadyMarkerRel,
