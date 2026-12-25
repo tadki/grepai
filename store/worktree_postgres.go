@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,12 +51,46 @@ func NewWorktreePostgresStore(ctx context.Context, dsn string, projectID string,
 		embeddingCacheNamespace: cacheNamespace,
 	}
 
-	if err := ensureWorktreeSchema(ctx, pool, vectorDimensions); err != nil {
+	if err := ensureWorktreeSchemaOnce(ctx, pool, vectorDimensions, dsn); err != nil {
 		pool.Close()
 		return nil, err
 	}
 
 	return store, nil
+}
+
+// wtSchemaKey identifies one worktree schema shape per process: the same DSN
+// with the same vector dimensions always gets the same DDL.
+type wtSchemaKey struct {
+	dsn        string
+	dimensions int
+}
+
+var (
+	wtSchemaEnsureMu sync.Mutex
+	wtSchemaEnsured  = map[wtSchemaKey]bool{}
+)
+
+// ensureWorktreeSchemaOnce runs ensureWorktreeSchema once per process per
+// (DSN, dimensions): every store open used to repeat the DDL round trips —
+// and their lock windows against hot tables — with no information gain after
+// the first. A failed ensure is never cached, so the next open retries.
+func ensureWorktreeSchemaOnce(ctx context.Context, pool *pgxpool.Pool, dimensions int, dsn string) error {
+	key := wtSchemaKey{dsn: dsn, dimensions: dimensions}
+	wtSchemaEnsureMu.Lock()
+	if wtSchemaEnsured[key] {
+		wtSchemaEnsureMu.Unlock()
+		return nil
+	}
+	wtSchemaEnsureMu.Unlock()
+
+	if err := ensureWorktreeSchema(ctx, pool, dimensions); err != nil {
+		return err
+	}
+	wtSchemaEnsureMu.Lock()
+	wtSchemaEnsured[key] = true
+	wtSchemaEnsureMu.Unlock()
+	return nil
 }
 
 // ensureWorktreeSchema creates the three worktree tables if they are missing.
