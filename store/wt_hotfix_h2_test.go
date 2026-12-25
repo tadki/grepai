@@ -150,13 +150,40 @@ func TestWTSWorktreeChunksHaveContentCacheIndex(t *testing.T) {
 			t.Fatalf("scan index row: %v", err)
 		}
 		lower := strings.ToLower(def)
-		if strings.Contains(lower, "content_hash") &&
-			strings.Contains(lower, "embedding_cache_namespace") &&
-			strings.Contains(lower, "project_id") &&
-			strings.Contains(lower, "where") &&
-			strings.Contains(lower, "content_hash") {
-			found = true
+		if !strings.Contains(lower, "content_hash") ||
+			!strings.Contains(lower, "embedding_cache_namespace") ||
+			!strings.Contains(lower, "project_id") {
+			continue
 		}
+		// The content-cache index must carry exactly the column order
+		// (project_id, content_hash, embedding_cache_namespace) — the cache
+		// lookups filter on all three, in that order — and must be partial
+		// on non-empty content_hash, or empty-hash rows (the default) would
+		// pollute the lookup path.
+		whereAt := strings.Index(lower, ") where")
+		openAt := strings.Index(lower, "(")
+		if openAt < 0 || whereAt < 0 || whereAt < openAt {
+			t.Fatalf("the content-cache index must be a partial index with an explicit column list, got %q", def)
+		}
+		cols := strings.Split(lower[openAt+1:whereAt], ",")
+		for i := range cols {
+			cols[i] = strings.TrimSpace(cols[i])
+		}
+		want := []string{"project_id", "content_hash", "embedding_cache_namespace"}
+		if len(cols) != len(want) {
+			t.Fatalf("content-cache index columns = %v, want exactly %v (def %q)", cols, want, def)
+		}
+		for i := range want {
+			if cols[i] != want[i] {
+				t.Fatalf("content-cache index column %d = %q, want %q — the column order must be (project_id, content_hash, embedding_cache_namespace) (def %q)", i, cols[i], want[i], def)
+			}
+		}
+		pred := lower[whereAt+len(") where"):]
+		if !strings.Contains(pred, "content_hash") ||
+			!(strings.Contains(pred, "!= ''") || strings.Contains(pred, "<> ''")) {
+			t.Fatalf("the content-cache index WHERE predicate must constrain content_hash to non-empty values, got %q", def)
+		}
+		found = true
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate indexes: %v", err)
