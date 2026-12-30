@@ -425,7 +425,7 @@ func measureWatcherWriteMode(ctx context.Context, t *testing.T, wtestDSN string,
 		"insert_300_new_ms": round3(durMS(insDur)), "insert_batch_100_ms": insBatchStats,
 		"index_bytes_before_writes": indexBytesBefore, "index_bytes_after_writes": indexBytesAfter,
 		"index_bytes_growth": indexBytesAfter - indexBytesBefore, "final_rows": liveRows,
-		"protocol": "each mode resets table via TRUNCATE + re-seed 8,000 rows + ANALYZE and starts with ONLY its own vector index; product PostgresStore.SaveChunks in batches of 100; 800 update-upserts (existing IDs, changed vectors) + 800 brand-new inserts",
+		"protocol": "each mode resets table via TRUNCATE + re-seed 4,000 rows + ANALYZE and starts with ONLY its own vector index; product PostgresStore.SaveChunks in batches of 100; 300 update-upserts (existing IDs, changed vectors) + 300 brand-new inserts",
 	}
 }
 

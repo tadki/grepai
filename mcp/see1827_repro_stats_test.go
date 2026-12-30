@@ -150,7 +150,7 @@ type densePlanInfo struct {
 var (
 	reExecTime  = regexp.MustCompile(`Execution Time: ([0-9.]+) ms`)
 	rePlanTime  = regexp.MustCompile(`Planning Time: ([0-9.]+) ms`)
-	reBuffers   = regexp.MustCompile(`Buffers: shared hit=(\d+) read=(\d+)`)
+	reBuffers   = regexp.MustCompile(`Buffers: shared hit=(\d+)(?: read=(\d+))?`)
 	reHeapBlock = regexp.MustCompile(`Heap Blocks: exact=(\d+)(?:, lossy=(\d+))?`)
 	reNodeLine  = regexp.MustCompile(`^\s*(?:->\s+)?([A-Za-z][A-Za-z ]+?)(?:\s+on\s+|\s*\(|\s+using\s+)`)
 )
@@ -190,7 +190,10 @@ func parseExplainText(text string) densePlanInfo {
 		if info.TotalPages == 0 {
 			if m := reBuffers.FindStringSubmatch(line); m != nil {
 				info.SharedHit, _ = strconv.ParseInt(m[1], 10, 64)
-				info.SharedRead, _ = strconv.ParseInt(m[2], 10, 64)
+				info.SharedRead = 0
+				if m[2] != "" {
+					info.SharedRead, _ = strconv.ParseInt(m[2], 10, 64)
+				}
 				info.TotalPages = info.SharedHit + info.SharedRead
 			}
 		}
@@ -210,6 +213,24 @@ func parseExplainText(text string) densePlanInfo {
 	}
 	info.TotalGiB = float64(info.TotalPages*8192) / (1024 * 1024 * 1024)
 	return info
+}
+
+func TestSEE1827ReproParseExplainBuffers(t *testing.T) {
+	cases := []struct {
+		name                       string
+		plan                       string
+		wantHit, wantRead, wantSum int64
+	}{
+		{"hit_only_pg_omits_read_zero", "Limit  (actual time=10.0..10.1 rows=40 loops=1)\n  Buffers: shared hit=176100\nExecution Time: 10.2 ms", 176100, 0, 176100},
+		{"hit_and_read", "Limit (actual time=1..2 rows=1)\n  Buffers: shared hit=155962 read=20138\nExecution Time: 2.0 ms", 155962, 20138, 176100},
+		{"both_zero", "Limit (actual time=1..2 rows=1)\n  Buffers: shared hit=0 read=0\nExecution Time: 2.0 ms", 0, 0, 0},
+	}
+	for _, tc := range cases {
+		got := parseExplainText(tc.plan)
+		if got.SharedHit != tc.wantHit || got.SharedRead != tc.wantRead || got.TotalPages != tc.wantSum {
+			t.Fatalf("%s: got hit=%d read=%d total=%d, want %d/%d/%d", tc.name, got.SharedHit, got.SharedRead, got.TotalPages, tc.wantHit, tc.wantRead, tc.wantSum)
+		}
+	}
 }
 
 // reproReport accumulates measured sections into an atomically-rewritten JSON

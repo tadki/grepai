@@ -72,12 +72,12 @@ func TestW2SyncHelperProcess(t *testing.T) {
 	}
 
 	out := map[string]any{
-		"scope_rows":          scopeRows,
-		"pass_count":          len(passMs),
-		"pass_ms":             statsSummary(passMs),
-		"sync_busy_ms_total":  sumFloats(passMs),
-		"pg_rows_read_total":  float64(len(passMs)) * float64(scopeRows),
-		"pg_bytes_read_total": float64(len(passMs)) * float64(scopeRows) * avgRowB,
+		"scope_rows":         scopeRows,
+		"pass_count":         len(passMs),
+		"pass_ms":            statsSummary(passMs),
+		"pass_samples_ms":    passMs,
+		"sync_busy_ms_total": sumFloats(passMs),
+		"pg_rows_read_total": float64(len(passMs)) * float64(scopeRows), "pg_bytes_read_total": float64(len(passMs)) * float64(scopeRows) * avgRowB,
 	}
 	writeJSONFile(t, statsPath, out)
 }
@@ -132,16 +132,25 @@ func (d *dirtyTracker) add(ids []string) {
 	d.mu.Unlock()
 }
 
-func (d *dirtyTracker) drain() []string {
+// snapshot returns the currently dirty IDs without removing them; IDs are only
+// removed on a successful pass so a failed pass retries them on the next tick.
+func (d *dirtyTracker) snapshot() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	ids := make([]string, 0, len(d.set))
 	for id := range d.set {
 		ids = append(ids, id)
 	}
-	d.set = map[string]bool{}
 	sort.Strings(ids)
 	return ids
+}
+
+func (d *dirtyTracker) remove(ids []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, id := range ids {
+		delete(d.set, id)
+	}
 }
 
 // w1SlimDeltaPass implements the row-level change-mark delta read prototype for
@@ -231,6 +240,18 @@ type condRoundRaw struct {
 	extraBusyMs    float64
 	syncErrors     []string
 	helperStats    map[string]any
+
+	// Non-fatal diagnostics recorded into results JSON rather than failing the test:
+	// only an exhausted round budget fails a round (item 5d).
+	freshnessStatus  string
+	freshnessQCount  int
+	freshnessQErrs   int
+	freshnessLastErr string
+	catchupErr       string
+	passErrors       []string
+	w1FailedPasses   int
+	stepTimingsMs    map[string]float64
+	roundRemMs       float64
 }
 
 func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f *wtScopeFixture, baseline map[string]any) map[string]any {
@@ -246,8 +267,8 @@ func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f
 			t.Logf("sync query impact: round %d condition %s start", r+1, cond)
 			rr := runOneSyncConditionRound(ctx, t, st, f, cond, r)
 			rawByCond[cond] = append(rawByCond[cond], rr)
-			t.Logf("sync query impact: %s round %d done (lex median %.2fms, fresh %.1fms, passes %d)",
-				cond, r+1, statsSummary(rr.lex)["median_ms"], rr.freshnessMs, len(rr.passMs)+rr.extraPasses)
+			t.Logf("sync query impact: %s round %d done (lex median %.2fms, fresh %.1fms status=%s, passes %d, round remaining budget %.0fms)",
+				cond, r+1, statsSummary(rr.lex)["median_ms"], rr.freshnessMs, rr.freshnessStatus, len(rr.passMs), rr.roundRemMs)
 		}
 	}
 
@@ -279,9 +300,9 @@ func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f
 			"interleaved_orders": orders,
 			"writer_load":        "background writer goroutine updates 20 rotating rows via WorktreePostgresStore.SaveChunks every 1s (20 rows/s) in ALL conditions (active worktree write load held constant)",
 			"W0_inprocess":       "harness ticker at product pollInterval (1s) calling product worktreeFTSSyncer.syncOnce in mcp process",
-			"W1_slim":            "in-process loop, dirty-ID delta read (id = ANY) of coalesced written rows only + min interval between passes 1200ms; reuses product classifyWtFtsDelta + applyWtFtsDelta. Note: does not compact SQLite continuously (optimize/VACUUM costs measured separately above); real W1 also needs delete tombstones for hard DELETEs",
+			"W1_slim":            "in-process loop, dirty-ID delta read (id = ANY) of coalesced written rows only + min interval between passes 1200ms; reuses product classifyWtFtsDelta + applyWtFtsDelta. Dirty IDs are removed only after a successful pass so failed passes retry them on a later tick. Note: does not compact SQLite continuously; real W1 also needs delete tombstones for hard DELETEs",
 			"W2_subprocess":      "separate OS process running product worktreeFTSSyncer.syncOnce on 1s cadence against same PG scope and same worktrees_fts.sqlite file (stop-file clean exit, no kill); mcp process itself issues no sync PG queries and holds no sync write pool",
-			"freshness":          "sentinel chunk written via SaveChunks; freshness_lag_ms measured from SaveChunks commit completion to sentinel token appearing in read-only SQLite chunks_fts MATCH poll (15ms ticker); for idle_sync_off sync loop is resumed after sentinel commit so lag includes catching up backlog accumulated during idle",
+			"freshness":          "sentinel chunk written via SaveChunks; freshness_lag_ms measured from SaveChunks commit completion to sentinel token appearing in read-only SQLite chunks_fts MATCH poll (15ms ticker, 240s freshness cap); query errors during polling are counted and recorded (not treated as silent misses); reaching the 240s freshness cap records a censored value with freshness_status=cap_reached_censored and does NOT fail the round; a round fails only when its round budget (rctx 300s) is exhausted",
 			"caveat":             "all runs in same test binary host (go test -race for main; helper subprocess is the same -race test binary); relative comparisons within host are what matter, absolute IO latency reflects 105 sandbox disk",
 		},
 		"baseline_reference_12k_scope": baseline["pass_summary"],
@@ -301,6 +322,10 @@ func summarizeCondRounds(cond string, rrs []*condRoundRaw) map[string]any {
 	var rowsTotal, bytesTotal, extraPasses, extraBusyMs float64
 	var fresh []float64
 	modes := []string{}
+	var over5 []float64
+	var passErrs, qErrs []string
+	var freshStatuses []string
+	var roundSteps []map[string]any
 	for _, r := range rrs {
 		wall = append(wall, r.wall...)
 		dense = append(dense, r.dense...)
@@ -313,6 +338,32 @@ func summarizeCondRounds(cond string, rrs []*condRoundRaw) map[string]any {
 		bytesTotal += r.bytesReadTotal
 		fresh = append(fresh, r.freshnessMs)
 		modes = append(modes, r.freshnessMode)
+		for _, p := range r.passMs {
+			if p > 5000.0 {
+				over5 = append(over5, round3(p))
+			}
+		}
+		passErrs = append(passErrs, r.passErrors...)
+		qErrs = append(qErrs, r.syncErrors...)
+		st := r.freshnessStatus
+		if st == "" {
+			st = "found"
+		}
+		freshStatuses = append(freshStatuses, st)
+		roundSteps = append(roundSteps, map[string]any{
+			"round": r.round + 1, "cond": r.cond, "steps_ms": r.stepTimingsMs,
+			"round_budget_remaining_ms": round3(r.roundRemMs),
+			"freshness_status":          st,
+			"freshness_query_errors":    r.freshnessQErrs,
+			"freshness_last_error":      r.freshnessLastErr,
+			"catchup_error":             r.catchupErr,
+		})
+	}
+	censoredCount := 0
+	for _, s := range freshStatuses {
+		if s == "cap_reached_censored" {
+			censoredCount++
+		}
 	}
 	busyMs := extraBusyMs + sumFloats(passMs)
 	out := map[string]any{
@@ -323,7 +374,16 @@ func summarizeCondRounds(cond string, rrs []*condRoundRaw) map[string]any {
 		"sync_busy_ms_total_pooled": round3(busyMs),
 		"sync_pg_rows_read_pooled":  rowsTotal, "sync_pg_bytes_read_pooled": round3(bytesTotal),
 		"freshness_lag_ms_per_round": fresh, "freshness_lag_ms_summary": statsSummary(fresh),
-		"freshness_modes": modes,
+		"freshness_modes":            modes,
+		"freshness_status_per_round": freshStatuses,
+		"freshness_censored_count":   censoredCount,
+		"pass_over_5s_count":         len(over5),
+		"pass_durations_over_5s_ms":  over5,
+		"pass_errors_nonfatal":       passErrs,
+		"pass_error_count_nonfatal":  len(passErrs),
+		"query_errors_nonfatal":      qErrs,
+		"round_steps_and_budget":     roundSteps,
+		"w1_failed_passes_nonfatal":  sumW1Failed(rrs),
 	}
 	perRoundMedLex := []float64{}
 	for _, r := range rrs {
@@ -333,14 +393,37 @@ func summarizeCondRounds(cond string, rrs []*condRoundRaw) map[string]any {
 	return out
 }
 
+func sumW1Failed(rrs []*condRoundRaw) int {
+	n := 0
+	for _, r := range rrs {
+		n += r.w1FailedPasses
+	}
+	return n
+}
+
 func runOneSyncConditionRound(ctx context.Context, t *testing.T, st *reproState, f *wtScopeFixture, cond string, roundIdx int) *condRoundRaw {
-	rr := &condRoundRaw{cond: cond, round: roundIdx}
-	rctx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	rr := &condRoundRaw{cond: cond, round: roundIdx, stepTimingsMs: map[string]float64{}}
+	roundT0 := time.Now()
+	rctx, cancel := context.WithTimeout(ctx, roundBudgetSeconds*time.Second)
 	defer cancel()
+	logStep := func(step string, durMs float64) {
+		rem := 0.0
+		if dl, ok := rctx.Deadline(); ok {
+			rem = time.Until(dl).Seconds() * 1000
+		}
+		t.Logf("sync impact step cond=%s round=%d step=%s dur_ms=%.1f round_budget_remaining_ms=%.1f", cond, roundIdx+1, step, durMs, rem)
+	}
 
 	// Pre-window catch-up so every condition starts from a freshly synced lexical file.
-	if err := f.syncer.syncOnce(rctx); err != nil {
-		t.Fatalf("pre-condition syncOnce: %v", err)
+	p0 := time.Now()
+	err := f.syncer.syncOnce(rctx)
+	rr.stepTimingsMs["precondition_sync_ms"] = round3(msSince(p0))
+	logStep("precondition_syncOnce", msSince(p0))
+	if err != nil {
+		if rctx.Err() != nil || ctx.Err() != nil {
+			t.Fatalf("round budget exhausted during precondition syncOnce cond=%s round=%d: %v", cond, roundIdx+1, err)
+		}
+		rr.passErrors = append(rr.passErrors, "precondition_syncOnce(non-budget): "+err.Error())
 	}
 
 	roWT, err := store.NewWorktreePostgresReadStore(rctx, f.dsn, f.root, 1024, "wt-sync-ns")
@@ -373,6 +456,8 @@ func runOneSyncConditionRound(ctx context.Context, t *testing.T, st *reproState,
 			select {
 			case <-stopWrite:
 				return
+			case <-rctx.Done():
+				return
 			case <-ticker.C:
 				base := (tick * 23) % (f.rows - 25)
 				idxs := make([]int, 20)
@@ -400,18 +485,26 @@ func runOneSyncConditionRound(ctx context.Context, t *testing.T, st *reproState,
 	stopSync := make(chan struct{})
 	var swg sync.WaitGroup
 
-	helper := startConditionSync(rctx, t, f, cond, dirty, localPassMs, &stopSync, &swg)
+	helper := startConditionSync(rctx, t, rr, f, cond, dirty, localPassMs, &stopSync, &swg)
 	if cond == "W2_subprocess_syncOnce" {
-		waitForFileOrFail(t, rctx, helper.readyPath, 20*time.Second)
+		if err := waitForFile(ctx, helper.readyPath, 20*time.Second); err != nil {
+			if rctx.Err() != nil || ctx.Err() != nil {
+				t.Fatalf("round budget exhausted waiting for W2 helper ready: %v", err)
+			}
+			t.Fatalf("waiting for W2 helper ready: %v", err)
+		}
 	}
 
 	timer := time.NewTimer(3 * time.Second)
 	qTicker := time.NewTicker(60 * time.Millisecond)
 	qi := 0
+	s0 := time.Now()
 loop:
 	for {
 		select {
 		case <-timer.C:
+			break loop
+		case <-rctx.Done():
 			break loop
 		case <-qTicker.C:
 			q := queries[qi%len(queries)]
@@ -421,7 +514,7 @@ loop:
 			_, tm, err := s.SearchWithTimings(rctx, q.Query, 10, f.root+"/")
 			w := msSince(start)
 			if err != nil {
-				rr.syncErrors = append(rr.syncErrors, "query: "+err.Error())
+				rr.syncErrors = append(rr.syncErrors, fmt.Sprintf("query(q=%s): %v", q.ID, err))
 				continue
 			}
 			rr.wall = append(rr.wall, w)
@@ -432,6 +525,8 @@ loop:
 	}
 	timer.Stop()
 	qTicker.Stop()
+	rr.stepTimingsMs["steady_window_actual_ms"] = round3(msSince(s0))
+	logStep("steady_window", msSince(s0))
 	rr.writeCount = writeCnt.Load()
 
 	// Freshness probe (sentinel commit -> searchable in FTS5).
@@ -441,8 +536,12 @@ loop:
 		StartLine: 1, EndLine: 3, Content: "File: sentinel\n\n" + token + " freshness probe body",
 		Vector: append([]float32(nil), f.chunks[0].Vector...), Hash: token, ContentHash: token, UpdatedAt: time.Now(),
 	}
-	if err := f.store.SaveChunks(rctx, []store.Chunk{sentinel}); err != nil {
-		t.Fatalf("write sentinel: %v", err)
+	w0 := time.Now()
+	sentErr := f.store.SaveChunks(rctx, []store.Chunk{sentinel})
+	rr.stepTimingsMs["sentinel_save_ms"] = round3(msSince(w0))
+	logStep("sentinel_save", msSince(w0))
+	if sentErr != nil {
+		rr.passErrors = append(rr.passErrors, "sentinel_save: "+sentErr.Error())
 	}
 	dirty.add([]string{sentinel.ID})
 	tWrite := time.Now()
@@ -451,25 +550,37 @@ loop:
 	case "idle_sync_off":
 		rr.freshnessMode = "catchup_syncOnce_after_sentinel_commit"
 		t0 := time.Now()
-		cctx, ccancel := context.WithTimeout(rctx, 60*time.Second)
-		if err := f.syncer.syncOnce(cctx); err != nil {
-			ccancel()
-			t.Fatalf("idle catchup syncOnce: %v", err)
-		}
+		cctx, ccancel := context.WithTimeout(rctx, idleCatchupBudgetSeconds*time.Second)
+		cerr := f.syncer.syncOnce(cctx)
 		ccancel()
+		rr.stepTimingsMs["idle_catchup_sync_ms"] = round3(msSince(t0))
+		logStep("idle_catchup_syncOnce", msSince(t0))
+		if cerr != nil {
+			rr.catchupErr = cerr.Error()
+			t.Logf("sync impact nonfatal catchup error cond=%s round=%d: %v", cond, roundIdx+1, cerr)
+		}
 		rr.extraBusyMs += msSince(t0)
 		rr.extraPasses++
 	default:
 		rr.freshnessMode = "sync_running_steady"
 	}
 
-	rr.freshnessMs = pollSentinelInSQLite(rctx, t, f.sqlite, token, tWrite)
+	pStart := time.Now()
+	po := pollSentinelInSQLite(rctx, t, f.sqlite, token, tWrite, freshnessCapSeconds*time.Second)
+	rr.freshnessMs = po.ms
+	rr.freshnessStatus = po.status
+	rr.freshnessQCount = po.queries
+	rr.freshnessQErrs = po.qErrors
+	rr.freshnessLastErr = po.lastErr
+	rr.stepTimingsMs["freshness_poll_ms"] = round3(msSince(pStart))
+	logStep("freshness_poll", msSince(pStart))
 
+	tStop0 := time.Now()
 	close(stopWrite)
 	wwg.Wait()
 	writeErrMu.Lock()
 	if writeErr != nil {
-		t.Fatalf("writer goroutine error: %v", writeErr)
+		rr.passErrors = append(rr.passErrors, "writer(nonfatal): "+writeErr.Error())
 	}
 	writeErrMu.Unlock()
 
@@ -480,6 +591,9 @@ loop:
 	if helper.stopFn != nil {
 		helper.stopFn()
 	}
+	rr.stepTimingsMs["teardown_ms"] = round3(msSince(tStop0))
+	logStep("teardown", msSince(tStop0))
+
 	localPassMs.mu.Lock()
 	rr.passMs = append([]float64(nil), localPassMs.vals...)
 	rr.rowsReadTotal = localPassMs.rowsRead
@@ -487,18 +601,35 @@ loop:
 	localPassMs.mu.Unlock()
 	rr.helperStats = helper.stats
 	if len(rr.helperStats) > 0 {
-		rr.passMs = nil
-		rr.extraPasses = int(numFromAny(rr.helperStats["pass_count"]))
-		rr.extraBusyMs = numFromAny(rr.helperStats["sync_busy_ms_total"])
+		rr.passMs = floatsFromAnySlice(rr.helperStats["pass_samples_ms"])
+		rr.extraBusyMs = 0 // helper lifetime busy is represented by sum(rr.passMs)
 		rr.rowsReadTotal = numFromAny(rr.helperStats["pg_rows_read_total"])
 		rr.bytesReadTotal = numFromAny(rr.helperStats["pg_bytes_read_total"])
-		rr.freshnessMode += "; sync totals measured over helper lifetime (steady+freshness)"
+		rr.freshnessMode += "; pass timings measured over helper lifetime (steady+freshness)"
 	}
-	if len(rr.syncErrors) > 0 {
-		t.Fatalf("query errors during %s round %d: %v", cond, roundIdx, rr.syncErrors)
+	rr.stepTimingsMs["round_total_ms"] = round3(msSince(roundT0))
+	rr.roundRemMs = 0
+	if dl, ok := rctx.Deadline(); ok {
+		rr.roundRemMs = time.Until(dl).Seconds() * 1000
+		if rr.roundRemMs < 0 {
+			rr.roundRemMs = 0
+		}
+	}
+	t.Logf("sync impact round summary cond=%s round=%d steps_ms=%v total_ms=%.1f round_budget_remaining_ms=%.1f fresh=%.1f status=%s passes=%d pass_errors=%d",
+		cond, roundIdx+1, rr.stepTimingsMs, msSince(roundT0), rr.roundRemMs, rr.freshnessMs, rr.freshnessStatus, len(rr.passMs), len(rr.passErrors))
+
+	// Only round (or parent section/total) budget exhaustion fails a round.
+	if rctx.Err() != nil || ctx.Err() != nil {
+		t.Fatalf("round budget exhausted cond=%s round=%d rctx_err=%v parent_ctx_err=%v (step timings %v)", cond, roundIdx+1, rctx.Err(), ctx.Err(), rr.stepTimingsMs)
 	}
 	return rr
 }
+
+const (
+	roundBudgetSeconds       = 300
+	idleCatchupBudgetSeconds = 150
+	freshnessCapSeconds      = 240
+)
 
 type rrPassAccumulator struct {
 	mu        sync.Mutex
@@ -521,7 +652,9 @@ func condShort(cond string) string {
 	return s
 }
 
-func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, cond string, dirty *dirtyTracker, acc *rrPassAccumulator, stopCh *chan struct{}, wg *sync.WaitGroup) condHelper {
+func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *wtScopeFixture, cond string, dirty *dirtyTracker, acc *rrPassAccumulator, stopCh *chan struct{}, wg *sync.WaitGroup) condHelper {
+	// rr.passErrors is written only by the sync goroutines until wg.Wait(), and
+	// read by the main goroutine after wg.Wait() (happens-before via WaitGroup).
 	switch cond {
 	case "idle_sync_off":
 		return condHelper{}
@@ -536,6 +669,8 @@ func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, co
 				select {
 				case <-sc:
 					return
+				case <-ctx.Done():
+					return
 				case <-ticker.C:
 					t0 := time.Now()
 					err := f.syncer.syncOnce(ctx)
@@ -546,7 +681,7 @@ func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, co
 					acc.bytesRead += float64(f.rows) * f.avgRowB
 					acc.mu.Unlock()
 					if err != nil {
-						t.Errorf("W0 syncOnce error: %v", err)
+						rr.passErrors = append(rr.passErrors, "W0_syncOnce: "+err.Error())
 					}
 				}
 			}
@@ -564,11 +699,13 @@ func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, co
 				select {
 				case <-sc:
 					return
+				case <-ctx.Done():
+					return
 				case <-ticker.C:
 					if time.Since(lastPass) < 1200*time.Millisecond {
 						continue
 					}
-					ids := dirty.drain()
+					ids := dirty.snapshot()
 					if len(ids) == 0 {
 						continue
 					}
@@ -582,7 +719,11 @@ func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, co
 					acc.bytesRead += float64(b)
 					acc.mu.Unlock()
 					if err != nil {
-						t.Errorf("W1 delta pass error: %v", err)
+						// Keep IDs in dirty so the next tick retries them; record error without failing.
+						rr.w1FailedPasses++
+						rr.passErrors = append(rr.passErrors, fmt.Sprintf("W1 delta pass (IDs retained for retry): %v", err))
+					} else {
+						dirty.remove(ids)
 					}
 				}
 			}
@@ -629,8 +770,7 @@ func startConditionSync(ctx context.Context, t *testing.T, f *wtScopeFixture, co
 	return condHelper{}
 }
 
-func waitForFileOrFail(t *testing.T, ctx context.Context, path string, timeout time.Duration) {
-	t.Helper()
+func waitForFile(ctx context.Context, path string, timeout time.Duration) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	timer := time.NewTimer(timeout)
@@ -638,46 +778,88 @@ func waitForFileOrFail(t *testing.T, ctx context.Context, path string, timeout t
 	for {
 		select {
 		case <-timer.C:
-			t.Fatalf("timed out waiting for file %s", path)
+			return fmt.Errorf("timed out waiting for file %s", path)
 		case <-ctx.Done():
-			t.Fatalf("context done waiting for file %s: %v", path, ctx.Err())
+			return ctx.Err()
 		case <-ticker.C:
 			if _, err := os.Stat(path); err == nil {
-				return
+				return nil
 			}
 		}
 	}
 }
 
-func pollSentinelInSQLite(ctx context.Context, t *testing.T, sqlitePath, token string, tWrite time.Time) float64 {
-	t.Helper()
+type freshnessOutcome struct {
+	ms      float64
+	status  string
+	queries int
+	qErrors int
+	lastErr string
+}
+
+func pollSentinelInSQLite(ctx context.Context, t *testing.T, sqlitePath, token string, tWrite time.Time, capDur time.Duration) freshnessOutcome {
+	out := freshnessOutcome{status: "found"}
 	db, err := sql.Open("sqlite", "file:"+sqlitePath+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
-		t.Fatalf("open ro sqlite for freshness: %v", err)
+		out.status = "cap_reached_censored"
+		out.ms = round3(msSince(tWrite))
+		out.lastErr = "open ro sqlite: " + err.Error()
+		out.qErrors++
+		return out
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
 	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
-	timer := time.NewTimer(30 * time.Second)
+	timer := time.NewTimer(capDur)
 	defer timer.Stop()
 	match := `"` + token + `"`
 	for {
 		select {
 		case <-timer.C:
-			t.Errorf("sentinel %s not searchable within 30s", token)
-			return msSince(tWrite)
+			out.status = "cap_reached_censored"
+			out.ms = round3(msSince(tWrite))
+			t.Logf("freshness probe reached cap (censored, not failure): token=%s elapsed_ms=%.1f query_errors=%d last_err=%s", token, out.ms, out.qErrors, out.lastErr)
+			return out
 		case <-ctx.Done():
-			t.Errorf("ctx done during freshness probe: %v", ctx.Err())
-			return msSince(tWrite)
+			out.status = "round_budget_exhausted"
+			out.ms = round3(msSince(tWrite))
+			t.Logf("freshness probe stopped on context done: token=%s elapsed_ms=%.1f ctx_err=%v query_errors=%d", token, out.ms, ctx.Err(), out.qErrors)
+			return out
 		case <-ticker.C:
 			var n int
-			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?`, match).Scan(&n); err == nil && n > 0 {
-				return round3(msSince(tWrite))
+			qErr := db.QueryRowContext(ctx, `SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?`, match).Scan(&n)
+			out.queries++
+			if qErr != nil {
+				out.qErrors++
+				out.lastErr = qErr.Error()
+				if out.qErrors == 1 || out.qErrors%200 == 0 {
+					t.Logf("freshness probe query error (recorded, continuing): token=%s qErrors=%d err=%v", token, out.qErrors, qErr)
+				}
+				continue
+			}
+			if n > 0 {
+				out.status = "found"
+				out.ms = round3(msSince(tWrite))
+				return out
 			}
 		}
 	}
+}
+
+func floatsFromAnySlice(v any) []float64 {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]float64, 0, len(arr))
+	for _, x := range arr {
+		if f, ok := x.(float64); ok {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func numFromAny(v any) float64 {

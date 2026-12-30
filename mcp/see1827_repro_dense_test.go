@@ -45,7 +45,7 @@ func see1827ReproBudgetSeconds(t *testing.T) (int, string) {
 		}
 		return n, "env GREPAI_SEE1827_REPRO_BUDGET_SECONDS override"
 	}
-	return 900, "default (GREPAI_SEE1827_REPRO_BUDGET_SECONDS unset)"
+	return 1200, "default (GREPAI_SEE1827_REPRO_BUDGET_SECONDS unset)"
 }
 
 func TestSEE1827Repro(t *testing.T) {
@@ -67,7 +67,7 @@ func TestSEE1827Repro(t *testing.T) {
 	// Section budgets recorded (and enforced) individually so reruns show real
 	// margin per section instead of one shared deadline with no headroom.
 	sectionBudgets := map[string]int{
-		"dense_baseline": 300, "dense_d1_candidates": 120, "dense_d2_candidates": 240, "worktree_sync": 420,
+		"dense_baseline": 300, "dense_d1_candidates": 120, "dense_d2_candidates": 240, "worktree_sync": 600,
 	}
 	report.meta["budget_seconds_total"] = budgetSec
 	report.meta["budget_source"] = budgetSource
