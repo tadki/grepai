@@ -234,10 +234,11 @@ func TestSEE1827TimingLogWorktreeMode(t *testing.T) {
 	see1827CreateSchema(t, baseDSN, "see1827_wt_timing")
 	schema := "see1827_wt_timing,public"
 	directDSN := see1827WithDSNParams(t, baseDSN, "", schema)
-	proxyDSN := see1827WithDSNParams(t, baseDSN, "", schema)
+	// No SQL tap proxy in this test: wsDSN talks to Postgres directly.
+	wsDSN := see1827WithDSNParams(t, baseDSN, "", schema)
 
 	stub := see1827SlowEmbedStub(t, 35*time.Millisecond)
-	ws := wtSaveSandboxWorkspace(t, "Seed", proxyDSN, stub.URL, &config.HybridConfig{
+	ws := wtSaveSandboxWorkspace(t, "Seed", wsDSN, stub.URL, &config.HybridConfig{
 		Enabled: true, K: 60, Backend: config.HybridBackendFTS5,
 		SqlitePath: filepath.Join(home, "cache", "grepai-hybrid", "seed_fts.sqlite"),
 	})
@@ -249,7 +250,7 @@ func TestSEE1827TimingLogWorktreeMode(t *testing.T) {
 	see1827SeedWorktree(t, ctx, directDSN, root, ns, true, store.WorktreeStateReady)
 
 	wtFtsPath := wtFTSPathFor(ws.Search.Hybrid.SqlitePath)
-	syncer := wtFtsSyncerFor(t, ctx, proxyDSN, wtFtsPath)
+	syncer := wtFtsSyncerFor(t, ctx, wsDSN, wtFtsPath)
 	if err := syncer.syncOnce(ctx); err != nil {
 		t.Fatalf("sync worktree fts: %v", err)
 	}
@@ -339,11 +340,8 @@ func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 	root := scanRoot + "/see-1827/workdir/repo-bb"
 	see1827SeedWorktree(t, ctx, directDSN, root, ws.Embedder.CacheNamespace(), true, store.WorktreeStateReady)
 
-	// Full MCP JSON-RPC stdio server stack in-process (avoids go build in test suite).
-	binPath := ""
-
 	// Exactly ONE baseline grepai_search request in this process invocation.
-	stderrPath, stdoutText := see1827RunMCPBinary(t, ctx, binPath, home, scanRoot, map[string]any{
+	stderrPath, stdoutText := see1827RunMCPStdio(t, ctx, home, map[string]any{
 		"query": "fusionProbe 路由", "limit": 5,
 	})
 	t.Logf("black-box stderr file: %s", stderrPath)
@@ -373,7 +371,7 @@ func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 		t.Fatalf("sync worktree fts for black-box: %v", err)
 	}
 	wtSyncer.close()
-	wtStderrPath, wtStdout := see1827RunMCPBinary(t, ctx, binPath, home, scanRoot, map[string]any{
+	wtStderrPath, wtStdout := see1827RunMCPStdio(t, ctx, home, map[string]any{
 		"query": "fusionProbe 路由", "worktree": root, "limit": 5,
 	})
 	if !strings.Contains(wtStdout, "src/a.go") {
@@ -390,7 +388,10 @@ func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 	parseSee1827TimingLine(t, wtLines[0])
 }
 
-func see1827RunMCPBinary(t *testing.T, ctx context.Context, _ string, home, _ string, args map[string]any) (string, string) {
+// see1827RunMCPStdio serves exactly one MCP JSON-RPC grepai_search session over
+// the full in-process stdio server stack (avoids a go build inside the test
+// suite) and returns the captured stderr file path and the stdout text.
+func see1827RunMCPStdio(t *testing.T, ctx context.Context, home string, args map[string]any) (string, string) {
 	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)

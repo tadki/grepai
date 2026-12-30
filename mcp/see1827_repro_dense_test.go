@@ -66,8 +66,10 @@ func TestSEE1827Repro(t *testing.T) {
 	report.meta = buildReproMeta(t, ctx, cluster, sample)
 	// Section budgets recorded (and enforced) individually so reruns show real
 	// margin per section instead of one shared deadline with no headroom.
+	// worktree_sync is 900 (enlarged from 600 only): one saturated-host QA run
+	// exhausted the 600s cap, so the cap must leave headroom on shared machines.
 	sectionBudgets := map[string]int{
-		"dense_baseline": 300, "dense_d1_candidates": 120, "dense_d2_candidates": 240, "worktree_sync": 600,
+		"dense_baseline": 300, "dense_d1_candidates": 120, "dense_d2_candidates": 240, "worktree_sync": 900,
 	}
 	report.meta["budget_seconds_total"] = budgetSec
 	report.meta["budget_source"] = budgetSource
@@ -81,8 +83,12 @@ func TestSEE1827Repro(t *testing.T) {
 	timings := map[string]float64{}
 	budgetRemaining := map[string]float64{}
 	section := func(name string, fn func(*testing.T, *reproState)) {
+		sectionBudget, ok := sectionBudgets[name]
+		if !ok {
+			t.Fatalf("unknown repro section %q: no budget configured", name)
+		}
 		s0 := time.Now()
-		sctx, scancel := context.WithTimeout(ctx, time.Duration(sectionBudgets[name])*time.Second)
+		sctx, scancel := context.WithTimeout(ctx, time.Duration(sectionBudget)*time.Second)
 		prevCtx := st.ctx
 		st.ctx = sctx
 		defer scancel()
@@ -91,7 +97,7 @@ func TestSEE1827Repro(t *testing.T) {
 		wallSec := round3(msSince(s0) / 1000)
 		timings[name] = wallSec
 		report.meta["section_wall_seconds"] = timings
-		rem := float64(sectionBudgets[name]) - wallSec
+		rem := float64(sectionBudget) - wallSec
 		if rem < 0 {
 			rem = 0
 		}
@@ -107,15 +113,27 @@ func TestSEE1827Repro(t *testing.T) {
 
 func buildReproMeta(t *testing.T, ctx context.Context, c *reproCluster, s *reproSample) map[string]any {
 	t.Helper()
-	conn, err := c.connectAdmin(ctx, "postgres")
+	// pgvector is installed in the test database's public schema
+	// (see1827CreateSchema), not in the postgres admin DB; query it there and
+	// surface failures instead of silently recording an empty version.
+	u, err := url.Parse(c.baseDSN)
 	if err != nil {
-		t.Fatalf("meta admin connect: %v", err)
+		t.Fatalf("parse test DSN for repro meta: %v", err)
+	}
+	testDB := strings.TrimPrefix(u.Path, "/")
+	conn, err := c.connectAdmin(ctx, testDB)
+	if err != nil {
+		t.Fatalf("meta test-db connect (%s): %v", testDB, err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
 	var pgVersion string
-	_ = conn.QueryRow(ctx, `SELECT version()`).Scan(&pgVersion)
+	if err := conn.QueryRow(ctx, `SELECT version()`).Scan(&pgVersion); err != nil {
+		t.Fatalf("read pg version: %v", err)
+	}
 	var vecVersion string
-	_ = conn.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname='vector'`).Scan(&vecVersion)
+	if err := conn.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname='vector'`).Scan(&vecVersion); err != nil {
+		t.Fatalf("read pgvector extension version from test database %q: %v", testDB, err)
+	}
 
 	cpuModel := ""
 	if b, err := os.ReadFile("/proc/cpuinfo"); err == nil {

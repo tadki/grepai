@@ -132,10 +132,15 @@ func (s *Searcher) hybridSearch(ctx context.Context, query string, queryVector [
 	return FusionByKey(s.hybridCfg.EffectiveK(), limit, vectorResults, textResults), nil
 }
 
+// lexicalSplitter is implemented by lexical backends that can report BM25 and
+// substring-fallback durations separately; other backends fall back to
+// whole-call timing.
+type lexicalSplitter interface {
+	searchSplit(ctx context.Context, query string, limit int, pathPrefix string) ([]store.SearchResult, time.Duration, time.Duration, error)
+}
+
 func (s *Searcher) runLexical(ctx context.Context, lexical LexicalSearcher, query string, limit int, pathPrefix string, tm *Timings) ([]store.SearchResult, error) {
-	if split, ok := lexical.(interface {
-		searchSplit(context.Context, string, int, string) ([]store.SearchResult, time.Duration, time.Duration, error)
-	}); ok {
+	if split, ok := lexical.(lexicalSplitter); ok {
 		res, lexDur, fbDur, err := split.searchSplit(ctx, query, limit, pathPrefix)
 		tm.Lexical, tm.Fallback = lexDur, fbDur
 		return res, err

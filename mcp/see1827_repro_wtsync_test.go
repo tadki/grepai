@@ -197,7 +197,7 @@ func runReproWorktreeSync(t *testing.T, st *reproState) {
 		"product_code_paths": "worktreeFTSSyncer.open/syncOnce/readWorktreeChunkRows/classifyWtFtsDelta/applyWtFtsDelta and WorktreePostgresStore SaveChunks; query path uses product WorktreePostgresReadStore + search.Searcher.SearchWithTimings (FTS5 scoped BM25 + SubstringSearch fallback)",
 	}
 
-	// Product Go modernc full-build reference on 500 rows (measures Go-side FTS5 write rate).
+	// Product Go modernc full-build reference on 150 rows (measures Go-side FTS5 write rate).
 	out["product_go_full_build_reference_150rows"] = measureProductFullBuildReference(ctx, t, st, 150)
 
 	small := setupWTScope(t, ctx, st, "small", "see1827_wtsmall",
@@ -269,7 +269,7 @@ func measureProductFullBuildReference(ctx context.Context, t *testing.T, st *rep
 	s := wtFtsSyncerFor(t, ctx, dsn, dbPath)
 	t0 := time.Now()
 	if err := s.syncOnce(ctx); err != nil {
-		t.Fatalf("product full syncOnce 500: %v", err)
+		t.Fatalf("product full syncOnce %d rows: %v", refRows, err)
 	}
 	dur := msSince(t0)
 	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)

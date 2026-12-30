@@ -215,7 +215,10 @@ func parseExplainText(text string) densePlanInfo {
 	return info
 }
 
-func TestSEE1827ReproParseExplainBuffers(t *testing.T) {
+// TestSEE1827ParseExplainBuffers is a pure EXPLAIN-text parse check with no PG
+// dependency and no GREPAI_SEE1827_REPRO gate, so it stays outside the gated
+// TestSEE1827Repro* name class and always runs.
+func TestSEE1827ParseExplainBuffers(t *testing.T) {
 	cases := []struct {
 		name                       string
 		plan                       string

@@ -23,9 +23,10 @@ import (
 	"github.com/yoanbernabeu/grepai/store"
 )
 
-// TestW2SyncHelperProcess is the W2 separate-process sync worker. It is a no-op
-// unless SEE1827_SYNC_HELPER=1 and never calls t.Fatalf for stop-file shutdown.
-func TestW2SyncHelperProcess(t *testing.T) {
+// TestSEE1827W2SyncHelperProcess is the W2 separate-process sync worker entry
+// (spawned with -test.run from the repro harness). It is a no-op unless
+// SEE1827_SYNC_HELPER=1 and never calls t.Fatalf for stop-file shutdown.
+func TestSEE1827W2SyncHelperProcess(t *testing.T) {
 	if os.Getenv("SEE1827_SYNC_HELPER") != "1" {
 		return
 	}
@@ -248,10 +249,19 @@ type condRoundRaw struct {
 	freshnessQErrs   int
 	freshnessLastErr string
 	catchupErr       string
+	passErrMu        sync.Mutex
 	passErrors       []string
 	w1FailedPasses   int
 	stepTimingsMs    map[string]float64
 	roundRemMs       float64
+}
+
+// addPassError records a non-fatal pass diagnostic; safe for concurrent use by
+// the main goroutine (sentinel, writer, teardown) and the sync goroutines.
+func (rr *condRoundRaw) addPassError(msg string) {
+	rr.passErrMu.Lock()
+	defer rr.passErrMu.Unlock()
+	rr.passErrors = append(rr.passErrors, msg)
 }
 
 func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f *wtScopeFixture, baseline map[string]any) map[string]any {
@@ -423,7 +433,7 @@ func runOneSyncConditionRound(ctx context.Context, t *testing.T, st *reproState,
 		if rctx.Err() != nil || ctx.Err() != nil {
 			t.Fatalf("round budget exhausted during precondition syncOnce cond=%s round=%d: %v", cond, roundIdx+1, err)
 		}
-		rr.passErrors = append(rr.passErrors, "precondition_syncOnce(non-budget): "+err.Error())
+		rr.addPassError("precondition_syncOnce(non-budget): " + err.Error())
 	}
 
 	roWT, err := store.NewWorktreePostgresReadStore(rctx, f.dsn, f.root, 1024, "wt-sync-ns")
@@ -541,7 +551,14 @@ loop:
 	rr.stepTimingsMs["sentinel_save_ms"] = round3(msSince(w0))
 	logStep("sentinel_save", msSince(w0))
 	if sentErr != nil {
-		rr.passErrors = append(rr.passErrors, "sentinel_save: "+sentErr.Error())
+		// A sentinel write that failed while a budget was still running makes the
+		// freshness number meaningless: fail the round. A budget-caused failure
+		// is only recorded; the budget-exhaustion checks below decide the round.
+		if rctx.Err() != nil || ctx.Err() != nil {
+			rr.addPassError("sentinel_save(budget): " + sentErr.Error())
+		} else {
+			t.Fatalf("sentinel save failed cond=%s round=%d (round budget not exhausted): %v", cond, roundIdx+1, sentErr)
+		}
 	}
 	dirty.add([]string{sentinel.ID})
 	tWrite := time.Now()
@@ -583,10 +600,18 @@ loop:
 	close(stopWrite)
 	wwg.Wait()
 	writeErrMu.Lock()
-	if writeErr != nil {
-		rr.passErrors = append(rr.passErrors, "writer(nonfatal): "+writeErr.Error())
-	}
+	failedWriteErr := writeErr
 	writeErrMu.Unlock()
+	if failedWriteErr != nil {
+		// A writer that died mid-round (not because a budget ran out) means the
+		// constant 20 rows/s write load broke down: the round no longer measures
+		// the protocol, so fail it. Budget-caused deaths are recorded only.
+		if rctx.Err() != nil || ctx.Err() != nil {
+			rr.addPassError("writer(budget): " + failedWriteErr.Error())
+		} else {
+			t.Fatalf("writer thread failed mid-round cond=%s round=%d (round budget not exhausted): %v", cond, roundIdx+1, failedWriteErr)
+		}
+	}
 
 	if stopSync != nil {
 		close(stopSync)
@@ -629,7 +654,7 @@ loop:
 		if measurementBudgetExhausted {
 			t.Fatalf("round budget exhausted during measurement phase cond=%s round=%d rctx_err=%v (step timings %v)", cond, roundIdx+1, rctx.Err(), rr.stepTimingsMs)
 		}
-		rr.passErrors = append(rr.passErrors, "teardown_round_budget_end(nonfatal): "+rctx.Err().Error())
+		rr.addPassError("teardown_round_budget_end(nonfatal): " + rctx.Err().Error())
 		rr.stepTimingsMs["teardown_hit_round_budget_end"] = 1
 	}
 	if ctx.Err() != nil {
@@ -666,8 +691,9 @@ func condShort(cond string) string {
 }
 
 func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *wtScopeFixture, cond string, dirty *dirtyTracker, acc *rrPassAccumulator, stopCh *chan struct{}, wg *sync.WaitGroup) condHelper {
-	// rr.passErrors is written only by the sync goroutines until wg.Wait(), and
-	// read by the main goroutine after wg.Wait() (happens-before via WaitGroup).
+	// rr.passErrors appends must go through addPassError (mutex): the main
+	// goroutine also records sentinel and writer failures while the sync
+	// goroutines started here are still running.
 	switch cond {
 	case "idle_sync_off":
 		return condHelper{}
@@ -694,7 +720,7 @@ func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *
 					acc.bytesRead += float64(f.rows) * f.avgRowB
 					acc.mu.Unlock()
 					if err != nil {
-						rr.passErrors = append(rr.passErrors, "W0_syncOnce: "+err.Error())
+						rr.addPassError("W0_syncOnce: " + err.Error())
 					}
 				}
 			}
@@ -734,7 +760,7 @@ func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *
 					if err != nil {
 						// Keep IDs in dirty so the next tick retries them; record error without failing.
 						rr.w1FailedPasses++
-						rr.passErrors = append(rr.passErrors, fmt.Sprintf("W1 delta pass (IDs retained for retry): %v", err))
+						rr.addPassError(fmt.Sprintf("W1 delta pass (IDs retained for retry): %v", err))
 					} else {
 						dirty.remove(ids)
 					}
@@ -747,7 +773,7 @@ func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *
 		readyPath := filepath.Join(dir, "ready")
 		stopPath := filepath.Join(dir, "stop")
 		statsPath := filepath.Join(dir, "stats.json")
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestW2SyncHelperProcess$", "-test.v")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSEE1827W2SyncHelperProcess$", "-test.v")
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
 		cmd.Env = append(os.Environ(),
@@ -768,11 +794,22 @@ func startConditionSync(ctx context.Context, t *testing.T, rr *condRoundRaw, f *
 			go func() { done <- cmd.Wait() }()
 			select {
 			case err := <-done:
+				// A round/section budget end during teardown kills the helper via
+				// exec.CommandContext; that shutdown is expected and must not fail
+				// the test (item 5e), so record it as a non-fatal diagnostic.
 				if err != nil {
-					t.Errorf("W2 helper exited with error: %v\nstdout=%s\nstderr=%s", err, outBuf.String(), errBuf.String())
+					if ctx.Err() != nil {
+						rr.addPassError("W2 helper killed by budget end: " + err.Error())
+					} else {
+						t.Errorf("W2 helper exited with error: %v\nstdout=%s\nstderr=%s", err, outBuf.String(), errBuf.String())
+					}
 				}
 			case <-time.After(20 * time.Second):
-				t.Errorf("W2 helper did not exit within 20s after stop file\nstderr=%s", errBuf.String())
+				if ctx.Err() != nil {
+					rr.addPassError("W2 helper did not exit within 20s after stop file (budget ended)")
+				} else {
+					t.Errorf("W2 helper did not exit within 20s after stop file\nstderr=%s", errBuf.String())
+				}
 			}
 			if b, err := os.ReadFile(statsPath); err == nil {
 				_ = json.Unmarshal(b, &h.stats)
