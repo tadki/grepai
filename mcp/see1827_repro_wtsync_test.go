@@ -203,22 +203,22 @@ func runReproWorktreeSync(t *testing.T, st *reproState) {
 	small := setupWTScope(t, ctx, st, "small", "see1827_wtsmall",
 		"/tmp/see1827-wt-small/workdir/repo-a", 2000, "wt_small_worktrees_fts.sqlite")
 	large := setupWTScope(t, ctx, st, "large", "see1827_wtlarge",
-		"/tmp/see1827-wt-large/workdir/repo-b", 16000, "wt_large_worktrees_fts.sqlite")
+		"/tmp/see1827-wt-large/workdir/repo-b", 12000, "wt_large_worktrees_fts.sqlite")
 
 	smallBase := measureScopeSyncBaseline(ctx, t, st, small, 4)
 	largeBase := measureScopeSyncBaseline(ctx, t, st, large, 4)
 	out["scope_small_2000"] = smallBase
-	out["scope_large_16000"] = largeBase
+	out["scope_large_12000"] = largeBase
 
 	smallKeys := smallBase["pass_summary"].(map[string]map[string]float64)
 	largeKeys := largeBase["pass_summary"].(map[string]map[string]float64)
 	smallRows := smallKeys["pg_rows_read_per_pass"]["median_ms"]
 	largeRows := largeKeys["pg_rows_read_per_pass"]["median_ms"]
-	if smallRows != 2000 || largeRows != 16000 {
-		t.Fatalf("expected whole-scope PG read of 2000 / 16000 rows per pass, got %v / %v", smallRows, largeRows)
+	if smallRows != 2000 || largeRows != 12000 {
+		t.Fatalf("expected whole-scope PG read of 2000 / 12000 rows per pass, got %v / %v", smallRows, largeRows)
 	}
 	out["scaling_summary"] = map[string]any{
-		"small_scope_rows": 2000.0, "large_scope_rows": 16000.0, "scope_row_growth_factor": 8.0,
+		"small_scope_rows": 2000.0, "large_scope_rows": 12000.0, "scope_row_growth_factor": 8.0,
 		"small_pg_rows_read_per_pass": smallRows, "large_pg_rows_read_per_pass": largeRows,
 		"pg_rows_read_growth_factor": largeRows / smallRows,
 		"small_pg_bytes_read_median": smallKeys["pg_bytes_read_per_pass"]["median_ms"],

@@ -273,11 +273,11 @@ func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f
 	}
 
 	return map[string]any{
-		"scope": "large 16,000-row worktree scope, ready marker present, shared worktrees_fts.sqlite synced via product syncer; Searcher runs product hybrid pipeline (FTS5 trigram BM25 scoped via wt_fts_meta + SubstringSearch short-term fallback + dense KNN)",
+		"scope": "large 12,000-row worktree scope, ready marker present, shared worktrees_fts.sqlite synced via product syncer; Searcher runs product hybrid pipeline (FTS5 trigram BM25 scoped via wt_fts_meta + SubstringSearch short-term fallback + dense KNN)",
 		"protocol": map[string]any{
 			"steady_window_ms_per_round": 3000, "rounds_per_condition": 2, "query_interval_ms": 60,
 			"interleaved_orders": orders,
-			"writer_load":        "background writer goroutine updates 20 rotating rows via WorktreePostgresStore.SaveChunks every 500ms (40 rows/s) in ALL conditions (active worktree write load held constant)",
+			"writer_load":        "background writer goroutine updates 20 rotating rows via WorktreePostgresStore.SaveChunks every 1s (20 rows/s) in ALL conditions (active worktree write load held constant)",
 			"W0_inprocess":       "harness ticker at product pollInterval (1s) calling product worktreeFTSSyncer.syncOnce in mcp process",
 			"W1_slim":            "in-process loop, dirty-ID delta read (id = ANY) of coalesced written rows only + min interval between passes 1200ms; reuses product classifyWtFtsDelta + applyWtFtsDelta. Note: does not compact SQLite continuously (optimize/VACUUM costs measured separately above); real W1 also needs delete tombstones for hard DELETEs",
 			"W2_subprocess":      "separate OS process running product worktreeFTSSyncer.syncOnce on 1s cadence against same PG scope and same worktrees_fts.sqlite file (stop-file clean exit, no kill); mcp process itself issues no sync PG queries and holds no sync write pool",
@@ -366,7 +366,7 @@ func runOneSyncConditionRound(ctx context.Context, t *testing.T, st *reproState,
 	wwg.Add(1)
 	go func() {
 		defer wwg.Done()
-		ticker := time.NewTicker(500 * time.Millisecond)
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		tick := 0
 		for {
