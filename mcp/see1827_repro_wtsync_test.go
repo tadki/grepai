@@ -218,7 +218,8 @@ func runReproWorktreeSync(t *testing.T, st *reproState) {
 		t.Fatalf("expected whole-scope PG read of 2000 / 12000 rows per pass, got %v / %v", smallRows, largeRows)
 	}
 	out["scaling_summary"] = map[string]any{
-		"small_scope_rows": 2000.0, "large_scope_rows": 12000.0, "scope_row_growth_factor": 8.0,
+		"small_scope_rows": smallRows, "large_scope_rows": largeRows,
+		"scope_row_growth_factor":     round3(largeRows / smallRows),
 		"small_pg_rows_read_per_pass": smallRows, "large_pg_rows_read_per_pass": largeRows,
 		"pg_rows_read_growth_factor": largeRows / smallRows,
 		"small_pg_bytes_read_median": smallKeys["pg_bytes_read_per_pass"]["median_ms"],

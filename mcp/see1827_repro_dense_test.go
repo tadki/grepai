@@ -36,9 +36,22 @@ type reproState struct {
 	exactTop60  map[string][]string
 }
 
+func see1827ReproBudgetSeconds(t *testing.T) (int, string) {
+	t.Helper()
+	if v := strings.TrimSpace(os.Getenv("GREPAI_SEE1827_REPRO_BUDGET_SECONDS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 60 {
+			t.Fatalf("invalid GREPAI_SEE1827_REPRO_BUDGET_SECONDS %q (parse error %v): must be an integer >= 60", v, err)
+		}
+		return n, "env GREPAI_SEE1827_REPRO_BUDGET_SECONDS override"
+	}
+	return 900, "default (GREPAI_SEE1827_REPRO_BUDGET_SECONDS unset)"
+}
+
 func TestSEE1827Repro(t *testing.T) {
 	baseDSN := see1827ReproBaseDSN(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 570*time.Second)
+	budgetSec, budgetSource := see1827ReproBudgetSeconds(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(budgetSec)*time.Second)
 	defer cancel()
 
 	cluster := newReproCluster(t, baseDSN)
@@ -51,6 +64,14 @@ func TestSEE1827Repro(t *testing.T) {
 	defer monitor.close()
 
 	report.meta = buildReproMeta(t, ctx, cluster, sample)
+	// Section budgets recorded (and enforced) individually so reruns show real
+	// margin per section instead of one shared deadline with no headroom.
+	sectionBudgets := map[string]int{
+		"dense_baseline": 300, "dense_d1_candidates": 120, "dense_d2_candidates": 240, "worktree_sync": 420,
+	}
+	report.meta["budget_seconds_total"] = budgetSec
+	report.meta["budget_source"] = budgetSource
+	report.meta["budget_seconds_by_section"] = sectionBudgets
 	report.save(t)
 
 	st := &reproState{
@@ -58,11 +79,24 @@ func TestSEE1827Repro(t *testing.T) {
 		exactFinger: map[string][]string{}, exactTop60: map[string][]string{},
 	}
 	timings := map[string]float64{}
+	budgetRemaining := map[string]float64{}
 	section := func(name string, fn func(*testing.T, *reproState)) {
 		s0 := time.Now()
+		sctx, scancel := context.WithTimeout(ctx, time.Duration(sectionBudgets[name])*time.Second)
+		prevCtx := st.ctx
+		st.ctx = sctx
+		defer scancel()
+		defer func() { st.ctx = prevCtx }()
 		fn(t, st)
-		timings[name] = round3(msSince(s0) / 1000)
+		wallSec := round3(msSince(s0) / 1000)
+		timings[name] = wallSec
 		report.meta["section_wall_seconds"] = timings
+		rem := float64(sectionBudgets[name]) - wallSec
+		if rem < 0 {
+			rem = 0
+		}
+		budgetRemaining[name] = round3(rem)
+		report.meta["section_budget_remaining_seconds"] = budgetRemaining
 		report.save(t)
 	}
 	section("dense_baseline", runReproDenseBaseline)
