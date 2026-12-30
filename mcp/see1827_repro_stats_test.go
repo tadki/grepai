@@ -151,7 +151,7 @@ var (
 	reExecTime  = regexp.MustCompile(`Execution Time: ([0-9.]+) ms`)
 	rePlanTime  = regexp.MustCompile(`Planning Time: ([0-9.]+) ms`)
 	reBuffers   = regexp.MustCompile(`Buffers: shared hit=(\d+)(?: read=(\d+))?`)
-	reHeapBlock = regexp.MustCompile(`Heap Blocks: exact=(\d+)(?:, lossy=(\d+))?`)
+	reHeapBlock = regexp.MustCompile(`Heap Blocks:(?: exact=(\d+))?(?: lossy=(\d+))?`)
 	reNodeLine  = regexp.MustCompile(`^\s*(?:->\s+)?([A-Za-z][A-Za-z ]+?)(?:\s+on\s+|\s*\(|\s+using\s+)`)
 )
 
