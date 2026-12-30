@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -18,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/search"
 	"github.com/yoanbernabeu/grepai/store"
@@ -303,20 +303,10 @@ func TestSEE1827TimingLogWorktreeMode(t *testing.T) {
 	}
 }
 
-func TestSEE1827TimingLogBinaryBlackBox(t *testing.T) {
+func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 	baseDSN := see1827RequireLoopbackDSN(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	// Resolve caches before wtSandboxHome overrides HOME, otherwise go env
-	// computes a fresh GOPATH inside the sandbox and unpacks read-only modules.
-	goEnvOut, err := exec.CommandContext(ctx, "go", "env", "GOPATH", "GOMODCACHE", "GOCACHE").Output()
-	if err != nil {
-		t.Fatalf("go env: %v", err)
-	}
-	envLines := strings.Split(strings.TrimSpace(string(goEnvOut)), "\n")
-	if len(envLines) != 3 {
-		t.Fatalf("unexpected go env output: %q", string(goEnvOut))
-	}
 	home := wtSandboxHome(t)
 	scanRoot := filepath.ToSlash(filepath.Join(home, "multica_workspaces"))
 	t.Setenv("GREPAI_WORKTREE_SCAN_ROOT", scanRoot)
@@ -349,24 +339,8 @@ func TestSEE1827TimingLogBinaryBlackBox(t *testing.T) {
 	root := scanRoot + "/see-1827/workdir/repo-bb"
 	see1827SeedWorktree(t, ctx, directDSN, root, ws.Embedder.CacheNamespace(), true, store.WorktreeStateReady)
 
-	binPath := filepath.Join(t.TempDir(), "grepai-bb")
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "github.com/yoanbernabeu/grepai/cmd/grepai")
-	var cleanEnv []string
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "GOPATH=") || strings.HasPrefix(kv, "GOMODCACHE=") || strings.HasPrefix(kv, "GOCACHE=") {
-			continue
-		}
-		cleanEnv = append(cleanEnv, kv)
-	}
-	buildCmd.Env = append(cleanEnv,
-		"GOTOOLCHAIN=auto",
-		"GOPATH="+envLines[0],
-		"GOMODCACHE="+envLines[1],
-		"GOCACHE="+envLines[2],
-	)
-	if bOut, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build grepai binary: %v\n%s", err, bOut)
-	}
+	// Full MCP JSON-RPC stdio server stack in-process (avoids go build in test suite).
+	binPath := ""
 
 	// Exactly ONE baseline grepai_search request in this process invocation.
 	stderrPath, stdoutText := see1827RunMCPBinary(t, ctx, binPath, home, scanRoot, map[string]any{
@@ -416,8 +390,10 @@ func TestSEE1827TimingLogBinaryBlackBox(t *testing.T) {
 	parseSee1827TimingLine(t, wtLines[0])
 }
 
-func see1827RunMCPBinary(t *testing.T, ctx context.Context, binPath, home, scanRoot string, args map[string]any) (string, string) {
+func see1827RunMCPBinary(t *testing.T, ctx context.Context, _ string, home, _ string, args map[string]any) (string, string) {
 	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	payload := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"see1827-bb","version":"1.0"}}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
@@ -426,30 +402,21 @@ func see1827RunMCPBinary(t *testing.T, ctx context.Context, binPath, home, scanR
 
 	runDir := t.TempDir()
 	stderrPath := filepath.Join(runDir, "stderr.log")
-	stderrFile, err := os.Create(stderrPath)
+	lb := captureSee1827Log(t)
+	outBuf := &lockedLogBuffer{}
+	srv, err := NewServerWithWorkspace("", "Seed")
 	if err != nil {
-		t.Fatalf("create stderr file: %v", err)
+		t.Fatalf("NewServerWithWorkspace: %v", err)
 	}
-	defer stderrFile.Close()
-
-	cmd := exec.CommandContext(ctx, binPath, "mcp-serve", "--workspace", "Seed")
-	cmd.Dir = runDir
-	cmd.Stdin = strings.NewReader(payload)
-	cmd.Stderr = stderrFile
-	tmpDir := t.TempDir()
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + home,
-		"USERPROFILE=" + home,
-		"TMPDIR=" + tmpDir,
-		"GREPAI_WORKTREE_SCAN_ROOT=" + scanRoot,
+	srv.wtFtsSyncer = &worktreeFTSSyncer{} // prevent process-wide lazy singleton startup in unit tests
+	stdioSrv := server.NewStdioServer(srv.mcpServer)
+	if err := stdioSrv.Listen(ctx, strings.NewReader(payload), outBuf); err != nil {
+		t.Fatalf("stdio server listen: %v", err)
 	}
-	var stdoutBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("mcp-serve binary failed: %v", err)
+	if err := os.WriteFile(stderrPath, []byte(lb.String()), 0o644); err != nil {
+		t.Fatalf("write stderr file: %v", err)
 	}
-	return stderrPath, stdoutBuf.String()
+	return stderrPath, outBuf.String()
 }
 
 func mustJSON(t *testing.T, v any) string {
