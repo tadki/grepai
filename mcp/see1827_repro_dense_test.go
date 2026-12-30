@@ -113,9 +113,12 @@ func TestSEE1827Repro(t *testing.T) {
 
 func buildReproMeta(t *testing.T, ctx context.Context, c *reproCluster, s *reproSample) map[string]any {
 	t.Helper()
-	// pgvector is installed in the test database's public schema
-	// (see1827CreateSchema), not in the postgres admin DB; query it there and
-	// surface failures instead of silently recording an empty version.
+	// pgvector lives in the test database's public schema, but on a brand-new
+	// test database no section has run see1827CreateSchema yet when meta is
+	// built. Create it here (idempotent — the same statement the schema helper
+	// and product ensureSchema use) so a fresh-DB official command survives
+	// startup, and surface real query failures instead of recording an empty
+	// version.
 	u, err := url.Parse(c.baseDSN)
 	if err != nil {
 		t.Fatalf("parse test DSN for repro meta: %v", err)
@@ -126,6 +129,9 @@ func buildReproMeta(t *testing.T, ctx context.Context, c *reproCluster, s *repro
 		t.Fatalf("meta test-db connect (%s): %v", testDB, err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS vector SCHEMA public`); err != nil {
+		t.Fatalf("ensure vector extension in test database %q: %v", testDB, err)
+	}
 	var pgVersion string
 	if err := conn.QueryRow(ctx, `SELECT version()`).Scan(&pgVersion); err != nil {
 		t.Fatalf("read pg version: %v", err)

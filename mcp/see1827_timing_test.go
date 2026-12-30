@@ -314,14 +314,15 @@ func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 	see1827CreateSchema(t, baseDSN, "see1827_ws_bb")
 	schema := "see1827_ws_bb,public"
 	directDSN := see1827WithDSNParams(t, baseDSN, "", schema)
-	proxyDSN := see1827WithDSNParams(t, baseDSN, "", schema)
+	// No SQL tap proxy in this test: wsDSN talks to Postgres directly.
+	wsDSN := see1827WithDSNParams(t, baseDSN, "", schema)
 
 	stub := see1827SlowEmbedStub(t, 10*time.Millisecond)
 	ftsPath := filepath.Join(home, "cache", "grepai-hybrid", "seed_fts.sqlite")
 	if err := os.MkdirAll(filepath.Dir(ftsPath), 0o755); err != nil {
 		t.Fatalf("mkdir fts dir: %v", err)
 	}
-	ws := wtSaveSandboxWorkspace(t, "Seed", proxyDSN, stub.URL, &config.HybridConfig{
+	ws := wtSaveSandboxWorkspace(t, "Seed", wsDSN, stub.URL, &config.HybridConfig{
 		Enabled: true, K: 60, Backend: config.HybridBackendFTS5, SqlitePath: ftsPath,
 	})
 
@@ -366,7 +367,7 @@ func TestSEE1827TimingLogStdioBlackBox(t *testing.T) {
 	}
 
 	// Separate single-search invocation in worktree mode -> 1 worktree timing line.
-	wtSyncer := wtFtsSyncerFor(t, ctx, proxyDSN, wtFTSPathFor(ftsPath))
+	wtSyncer := wtFtsSyncerFor(t, ctx, wsDSN, wtFTSPathFor(ftsPath))
 	if err := wtSyncer.syncOnce(ctx); err != nil {
 		t.Fatalf("sync worktree fts for black-box: %v", err)
 	}
