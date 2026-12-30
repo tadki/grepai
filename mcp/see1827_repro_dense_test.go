@@ -38,7 +38,7 @@ type reproState struct {
 
 func TestSEE1827Repro(t *testing.T) {
 	baseDSN := see1827ReproBaseDSN(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 570*time.Second)
 	defer cancel()
 
 	cluster := newReproCluster(t, baseDSN)

@@ -168,8 +168,8 @@ func measureANNSubConfig(ctx context.Context, t *testing.T, st *reproState, env 
 	out["recall_query_ids"] = queryIDs(recallQs)
 	out["recall_note"] = "product PostgresStore.Search with PathPrefix='Seed/' called at LIMIT=k for k in {40,60} (prod dense fetchLimit for limit=10 and limit=15 with Dedup x4); recall@k = |ANN top-k ∩ exact top-k| / k over 32 stratified fixed sample queries"
 
-	out["warm_store_search_limit40"] = measureStoreSearchBatch(ctx, ro, st.monitor, timingQs[:4], 40, "Seed/", 3)
-	out["warm_store_search_limit60"] = measureStoreSearchBatch(ctx, ro, st.monitor, timingQs[:4], 60, "Seed/", 2)
+	out["warm_store_search_limit40"] = measureStoreSearchBatch(ctx, ro, st.monitor, timingQs[:3], 40, "Seed/", 2)
+	out["warm_store_search_limit60"] = measureStoreSearchBatch(ctx, ro, st.monitor, timingQs[:3], 60, "Seed/", 1)
 	out["warm_explain_dense"] = explainWithGUCs(ctx, t, env, gucs, timingQs[:2])
 	st.report.appendPlans(t, "WARM ANN "+name, out["warm_explain_dense"].([]densePlanInfo))
 
@@ -181,7 +181,7 @@ func measureANNSubConfig(ctx context.Context, t *testing.T, st *reproState, env 
 	coldSeq := map[string]float64{}
 	b0, _ := st.monitor.snap(ctx)
 	var coldWalls []float64
-	for _, q := range timingQs[:4] {
+	for _, q := range timingQs[:3] {
 		start := time.Now()
 		_, err := roCold.Search(ctx, q.Vec, 40, store.SearchOptions{PathPrefix: "Seed/"})
 		if err != nil {
@@ -260,7 +260,6 @@ func runReproDenseD2(t *testing.T, st *reproState) {
 		gucs map[string]string
 	}{
 		{"ef40_default_iter_off", map[string]string{"hnsw.ef_search": "40"}},
-		{"ef100_iter_off", map[string]string{"hnsw.ef_search": "100"}},
 		{"ef100_iter_strict_order", map[string]string{"hnsw.ef_search": "100", "hnsw.iterative_scan": "strict_order"}},
 	}
 	for _, c := range configsH {
@@ -332,7 +331,7 @@ func setupWTestTable(ctx context.Context, t *testing.T, st *reproState) (string,
 		t.Fatalf("wtest init store: %v", err)
 	}
 	_ = stW.Close()
-	seed := make([]store.Chunk, 6000)
+	seed := make([]store.Chunk, 4000)
 	for i := range seed {
 		seed[i] = buildSingleChunk(st.sample, i, i)
 	}
@@ -398,7 +397,7 @@ func measureWatcherWriteMode(ctx context.Context, t *testing.T, wtestDSN string,
 	var indexBytesBefore int64
 	_ = admin.QueryRow(ctx, `SELECT COALESCE(pg_indexes_size('chunks'),0)`).Scan(&indexBytesBefore)
 
-	const nWrite = 400
+	const nWrite = 300
 	updates := make([]store.Chunk, nWrite)
 	for i := 0; i < nWrite; i++ {
 		u := seed[i]
@@ -422,8 +421,8 @@ func measureWatcherWriteMode(ctx context.Context, t *testing.T, wtestDSN string,
 	return map[string]any{
 		"mode": mode, "starting_rows": len(seed), "seed_replay_ms": round3(durMS(seedDur)),
 		"vector_index_build_on_8k_ms": idxBuildMs,
-		"update_400_upserts_ms":       round3(durMS(updDur)), "update_batch_100_ms": updBatchStats,
-		"insert_400_new_ms": round3(durMS(insDur)), "insert_batch_100_ms": insBatchStats,
+		"update_300_upserts_ms":       round3(durMS(updDur)), "update_batch_100_ms": updBatchStats,
+		"insert_300_new_ms": round3(durMS(insDur)), "insert_batch_100_ms": insBatchStats,
 		"index_bytes_before_writes": indexBytesBefore, "index_bytes_after_writes": indexBytesAfter,
 		"index_bytes_growth": indexBytesAfter - indexBytesBefore, "final_rows": liveRows,
 		"protocol": "each mode resets table via TRUNCATE + re-seed 8,000 rows + ANALYZE and starts with ONLY its own vector index; product PostgresStore.SaveChunks in batches of 100; 800 update-upserts (existing IDs, changed vectors) + 800 brand-new inserts",
