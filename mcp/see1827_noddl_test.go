@@ -84,6 +84,11 @@ func see1827CreateSchema(t *testing.T, baseDSN, schema string) {
 		t.Fatalf("admin connect: %v", err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
+	// Keep pgvector in public so dropping a per-test schema never CASCADE-drops
+	// the shared extension underneath concurrent package test binaries.
+	if _, err := conn.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS vector SCHEMA public`); err != nil {
+		t.Fatalf("ensure vector extension in public: %v", err)
+	}
 	if _, err := conn.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
 		t.Fatalf("pre-drop schema %s: %v", schema, err)
 	}
