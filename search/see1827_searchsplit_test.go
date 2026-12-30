@@ -4,18 +4,26 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/yoanbernabeu/grepai/store"
 )
 
-// searchSplitStubStore overlays error injection on the shared fake so
-// searchSplit's fallback-error branch is reachable without a real FTS file.
+// searchSplitStubStore overlays error injection and a fixed delay on the
+// shared fake so searchSplit's fallback-error branch is reachable without a
+// real FTS file. The delay follows the cc6e234 precedent: an undelayed
+// in-memory stub measures as exactly 0 on coarse-clock platforms (Windows
+// CI), so the duration assertions below would fail deterministically.
 type searchSplitStubStore struct {
 	hybridFakeStore
-	subErr error
+	subErr   error
+	subDelay time.Duration
 }
 
 func (s *searchSplitStubStore) SubstringSearch(ctx context.Context, terms []string, extra []string, prefix string, limit int) ([]store.SearchResult, error) {
+	if s.subDelay > 0 {
+		time.Sleep(s.subDelay)
+	}
 	if s.subErr != nil {
 		return nil, s.subErr
 	}
@@ -26,11 +34,17 @@ func (s *searchSplitStubStore) SubstringSearch(ctx context.Context, terms []stri
 // of fts5Lexical.searchSplit left by tidy (§SPEC-007, CRAP 8.296 -> 8.0): the
 // limit<=0 default, the empty-term early return, the fallback-channel error
 // propagation, and the truncation of combined results to the requested limit.
+//
+// The fallback-duration assertions use a strict 15ms lower bound under a 20ms
+// stub delay (cc6e234 pattern): 20ms exceeds any platform clock tick, so the
+// measured duration is never quantized to 0, and dropping the fbDur
+// measurement in searchSplit deterministically fails both assertions.
 func TestSEE1827HardenSearchSplitBranches(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("limit below one uses the default", func(t *testing.T) {
-		f := &fts5Lexical{dbPath: t.TempDir() + "/absent.sqlite", st: &searchSplitStubStore{}}
+		f := &fts5Lexical{dbPath: t.TempDir() + "/absent.sqlite",
+			st: &searchSplitStubStore{subDelay: 20 * time.Millisecond}}
 		res, _, fb, err := f.searchSplit(ctx, "ab cd", 0, "")
 		if err != nil {
 			t.Fatalf("searchSplit with limit=0: %v", err)
@@ -38,8 +52,8 @@ func TestSEE1827HardenSearchSplitBranches(t *testing.T) {
 		if len(res) != 0 {
 			t.Fatalf("expected no results from short-term-only query, got %+v", res)
 		}
-		if fb == 0 {
-			t.Fatal("fallback channel duration must be measured, got 0")
+		if fb < 15*time.Millisecond {
+			t.Fatalf("fallback channel duration must be measured (>=15ms under 20ms stub delay), got %v", fb)
 		}
 	})
 
@@ -60,7 +74,7 @@ func TestSEE1827HardenSearchSplitBranches(t *testing.T) {
 	t.Run("fallback channel error propagates", func(t *testing.T) {
 		wantErr := errors.New("substring channel down")
 		f := &fts5Lexical{dbPath: t.TempDir() + "/absent.sqlite",
-			st: &searchSplitStubStore{subErr: wantErr}}
+			st: &searchSplitStubStore{subErr: wantErr, subDelay: 20 * time.Millisecond}}
 		res, _, fbDur, err := f.searchSplit(ctx, "ab", 3, "")
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("expected fallback error to propagate, got %v", err)
@@ -68,8 +82,8 @@ func TestSEE1827HardenSearchSplitBranches(t *testing.T) {
 		if res != nil {
 			t.Fatalf("expected no results on fallback error, got %+v", res)
 		}
-		if fbDur == 0 {
-			t.Fatal("fallback duration must be recorded even on error")
+		if fbDur < 15*time.Millisecond {
+			t.Fatalf("fallback duration must be recorded even on error (>=15ms under 20ms stub delay), got %v", fbDur)
 		}
 	})
 
