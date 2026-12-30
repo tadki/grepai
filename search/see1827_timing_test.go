@@ -194,7 +194,7 @@ func TestSEE1827TimingLogErrorStages(t *testing.T) {
 
 	t.Run("runtime lexical failure keeps dense-only results", func(t *testing.T) {
 		dbPath := buildTestFTSIndex(t, [][3]string{{"Seed/proj/a.py", "proj", "needle timeout"}})
-		s := NewSearcher(&timingTestStore{hybridFakeStore: &hybridFakeStore{dense: dense}},
+		s := NewSearcher(&timingTestStore{hybridFakeStore: &hybridFakeStore{dense: dense}, denseDelay: 5 * time.Millisecond},
 			timingTestEmbedder{}, timingFTSConfig(dbPath))
 		if _, err := s.Search(ctx, "needle", 5, ""); err != nil {
 			t.Fatalf("warmup search: %v", err)
@@ -209,7 +209,7 @@ func TestSEE1827TimingLogErrorStages(t *testing.T) {
 		if len(got) == 0 || got[0].Chunk.ID != dense[0].Chunk.ID {
 			t.Fatalf("expected dense results on lexical failure, got %+v", got)
 		}
-		if tm.Dense <= 0 || tm.Fallback != 0 {
+		if tm.Dense < 4*time.Millisecond || tm.Fallback != 0 {
 			t.Fatalf("unexpected timings on lexical failure: %+v", tm)
 		}
 	})
