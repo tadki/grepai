@@ -284,7 +284,7 @@ func measureSyncQueryImpact(ctx context.Context, t *testing.T, st *reproState, f
 			"freshness":          "sentinel chunk written via SaveChunks; freshness_lag_ms measured from SaveChunks commit completion to sentinel token appearing in read-only SQLite chunks_fts MATCH poll (15ms ticker); for idle_sync_off sync loop is resumed after sentinel commit so lag includes catching up backlog accumulated during idle",
 			"caveat":             "all runs in same test binary host (go test -race for main; helper subprocess is the same -race test binary); relative comparisons within host are what matter, absolute IO latency reflects 105 sandbox disk",
 		},
-		"baseline_reference_16k_scope": baseline["pass_summary"],
+		"baseline_reference_12k_scope": baseline["pass_summary"],
 		"by_condition":                 summaries,
 	}
 }

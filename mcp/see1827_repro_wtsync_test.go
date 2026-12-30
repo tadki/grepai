@@ -280,7 +280,7 @@ func measureProductFullBuildReference(ctx context.Context, t *testing.T, st *rep
 	return map[string]any{
 		"rows": refRows, "sync_once_full_build_ms": round3(dur), "ms_per_row": round3(dur / float64(refRows)),
 		"db_bytes_after_ref_rows": dbB,
-		"note":                    "product newWorktreeFTSSyncer.open on empty file + product syncOnce building refRows (~1.8KB code) of FTS5 trigram via Go modernc under -race; initial 2k/16k lexical files preloaded via Python C SQLite to keep runtime bounded",
+		"note":                    "product newWorktreeFTSSyncer.open on empty file + product syncOnce building refRows (~1.8KB code) of FTS5 trigram via Go modernc under -race; initial 2k/12k lexical files preloaded via Python C SQLite to keep runtime bounded",
 	}
 }
 
@@ -358,7 +358,7 @@ func measureScopeSyncBaseline(ctx context.Context, t *testing.T, st *reproState,
 		"avg_row_bytes_selected_cols": round3(f.avgRowB), "sqlite_page_size": f.pageSize,
 		"raw_passes": passRows, "pass_summary": summarizeKeys(passRows, keys),
 		"measurement_notes": map[string]string{
-			"preload_note":           "initial 2k/16k lexical files preloaded via Python C SQLite with exact product schema and live sha/rowid/digest so baseline measures steady-state syncOnce on tiny deltas; product Go full-build throughput is measured separately in product_go_full_build_reference_500rows",
+			"preload_note":           "initial 2k/12k lexical files preloaded via Python C SQLite with exact product schema and live sha/rowid/digest so baseline measures steady-state syncOnce on tiny deltas; product Go full-build throughput is measured separately in product_go_full_build_reference_150rows",
 			"pg_rows_and_bytes_read": "readWorktreeChunkRows SQL is SELECT id, file_path, start_line, end_line, content FROM grepai_worktree_chunks WHERE project_id=$1 (all scope rows); byte sum = sum(octet_length of those 3 text cols + 8B for two int cols), cross-checked against scope row count",
 			"pg_blks_deltas":         "pg_stat_database blks_hit/blks_read delta on the loopback test database across syncOnce only (SaveChunks write finished and snap taken afterwards)",
 			"wal_bytes":              "PRAGMA wal_checkpoint(TRUNCATE) before pass; .sqlite-wal file size read right after syncOnce returns, before next checkpoint; wal_page_frames_est = (wal_bytes-32)/(page_size+32)",

@@ -173,7 +173,7 @@ func measureANNSubConfig(ctx context.Context, t *testing.T, st *reproState, env 
 	out["warm_explain_dense"] = explainWithGUCs(ctx, t, env, gucs, timingQs[:2])
 	st.report.appendPlans(t, "WARM ANN "+name, out["warm_explain_dense"].([]densePlanInfo))
 
-	// Cold: one fresh cluster restart + FADV_DONTNEED per sub-config, run 6 distinct queries.
+	// Cold: one fresh cluster restart + FADV_DONTNEED per sub-config, run 3 distinct queries.
 	if err := st.cluster.restartWithBuffers(ctx, "128MB", true); err != nil {
 		t.Fatalf("ANN cold restart: %v", err)
 	}
@@ -193,7 +193,7 @@ func measureANNSubConfig(ctx context.Context, t *testing.T, st *reproState, env 
 	}
 	coldDelta, _ := st.monitor.delta(ctx, b0)
 	roCold.Close()
-	out["cold_sequence_6_queries_ms"] = coldSeq
+	out["cold_sequence_3_queries_ms"] = coldSeq
 	out["cold_sequence_wall_ms_summary"] = statsSummary(coldWalls)
 	out["cold_first_query_ms_strict_cold"] = coldSeq[timingQs[0].ID]
 	out["cold_sequence_pg_pages"] = map[string]int64{"blks_hit": coldDelta.BlksHit, "blks_read": coldDelta.BlksRead}
