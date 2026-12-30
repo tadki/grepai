@@ -35,6 +35,33 @@ type WorktreePostgresStore struct {
 }
 
 func NewWorktreePostgresStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*WorktreePostgresStore, error) {
+	store, err := newWorktreePostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureWorktreeSchemaOnce(ctx, store.pool, vectorDimensions, dsn); err != nil {
+		store.pool.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+// NewWorktreePostgresReadStore opens a worktree store for query paths without
+// ensureWorktreeSchemaOnce, so even the first query in a process never issues
+// worktree DDL. Ping preserves the eager connectivity check for callers.
+func NewWorktreePostgresReadStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*WorktreePostgresStore, error) {
+	store, err := newWorktreePostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.pool.Ping(ctx); err != nil {
+		store.pool.Close()
+		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
+	}
+	return store, nil
+}
+
+func newWorktreePostgresStorePool(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*WorktreePostgresStore, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
@@ -43,20 +70,12 @@ func NewWorktreePostgresStore(ctx context.Context, dsn string, projectID string,
 	if len(embeddingCacheNamespace) > 0 {
 		cacheNamespace = embeddingCacheNamespace[0]
 	}
-
-	store := &WorktreePostgresStore{
+	return &WorktreePostgresStore{
 		pool:                    pool,
 		projectID:               projectID,
 		dimensions:              vectorDimensions,
 		embeddingCacheNamespace: cacheNamespace,
-	}
-
-	if err := ensureWorktreeSchemaOnce(ctx, pool, vectorDimensions, dsn); err != nil {
-		pool.Close()
-		return nil, err
-	}
-
-	return store, nil
+	}, nil
 }
 
 // wtSchemaKey identifies one worktree schema shape per process: the same DSN

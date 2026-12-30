@@ -21,6 +21,34 @@ type PostgresStore struct {
 const lookupByContentHashSQL = `SELECT vector FROM chunks WHERE project_id = $1 AND content_hash = $2 AND embedding_cache_namespace = $3 AND vector IS NOT NULL LIMIT 1`
 
 func NewPostgresStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
+	s, err := newPostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		s.pool.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewPostgresReadStore opens a PostgresStore for query paths without running
+// ensureSchema: DDL belongs to writers (watch) so a reader never takes ACCESS
+// EXCLUSIVE locks on hot tables. Ping keeps the eager connectivity failure that
+// callers previously got from ensureSchema.
+func NewPostgresReadStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
+	s, err := newPostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.pool.Ping(ctx); err != nil {
+		s.pool.Close()
+		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
+	}
+	return s, nil
+}
+
+func newPostgresStorePool(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
@@ -29,20 +57,12 @@ func NewPostgresStore(ctx context.Context, dsn string, projectID string, vectorD
 	if len(embeddingCacheNamespace) > 0 {
 		cacheNamespace = embeddingCacheNamespace[0]
 	}
-
-	store := &PostgresStore{
+	return &PostgresStore{
 		pool:                    pool,
 		projectID:               projectID,
 		dimensions:              vectorDimensions,
 		embeddingCacheNamespace: cacheNamespace,
-	}
-
-	if err := store.ensureSchema(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-
-	return store, nil
+	}, nil
 }
 
 func (s *PostgresStore) ensureSchema(ctx context.Context) error {

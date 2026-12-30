@@ -198,7 +198,7 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		return mcp.NewToolResultError(fmt.Sprintf("worktree search requires the postgres backend; workspace %q uses %q", ws.Name, ws.Store.Backend)), nil
 	}
 
-	st, err := store.NewWorktreePostgresStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
+	st, err := store.NewWorktreePostgresReadStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to open worktree store: %v", err)), nil
 	}
