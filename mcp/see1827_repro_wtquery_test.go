@@ -574,6 +574,10 @@ loop:
 	rr.freshnessLastErr = po.lastErr
 	rr.stepTimingsMs["freshness_poll_ms"] = round3(msSince(pStart))
 	logStep("freshness_poll", msSince(pStart))
+	// Measurement phase is complete once freshness returns (found or capped).
+	// Anything the round rctx does after this is teardown time: errors caused by
+	// rctx ending during teardown are recorded only, never fatal (item 5e).
+	measurementBudgetExhausted := (po.status == "round_budget_exhausted") || (rctx.Err() != nil)
 
 	tStop0 := time.Now()
 	close(stopWrite)
@@ -618,9 +622,18 @@ loop:
 	t.Logf("sync impact round summary cond=%s round=%d steps_ms=%v total_ms=%.1f round_budget_remaining_ms=%.1f fresh=%.1f status=%s passes=%d pass_errors=%d",
 		cond, roundIdx+1, rr.stepTimingsMs, msSince(roundT0), rr.roundRemMs, rr.freshnessMs, rr.freshnessStatus, len(rr.passMs), len(rr.passErrors))
 
-	// Only round (or parent section/total) budget exhaustion fails a round.
-	if rctx.Err() != nil || ctx.Err() != nil {
-		t.Fatalf("round budget exhausted cond=%s round=%d rctx_err=%v parent_ctx_err=%v (step timings %v)", cond, roundIdx+1, rctx.Err(), ctx.Err(), rr.stepTimingsMs)
+	// Item 5(d)/(e): fail only when the round budget ran out during the measurement
+	// phase (or the parent section budget ran out). Round budget ending during
+	// teardown is recorded only.
+	if rctx.Err() != nil {
+		if measurementBudgetExhausted {
+			t.Fatalf("round budget exhausted during measurement phase cond=%s round=%d rctx_err=%v (step timings %v)", cond, roundIdx+1, rctx.Err(), rr.stepTimingsMs)
+		}
+		rr.passErrors = append(rr.passErrors, "teardown_round_budget_end(nonfatal): "+rctx.Err().Error())
+		rr.stepTimingsMs["teardown_hit_round_budget_end"] = 1
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("section/total budget exhausted during cond=%s round=%d ctx_err=%v (step timings %v)", cond, roundIdx+1, ctx.Err(), rr.stepTimingsMs)
 	}
 	return rr
 }
