@@ -233,6 +233,43 @@ Before using MCP mode, ensure:
 2. The project has been initialized (`grepai init`) or a workspace is configured (`grepai workspace create`)
 3. The index has been built (`grepai watch` or `grepai watch --workspace my-fullstack`)
 
+## Server-Side Behavior
+
+### Search Timing Log
+
+`grepai mcp-serve` writes one timing line to its stderr for every `grepai_search` request that is handled as a workspace search or a worktree search, whether the search succeeds or the handler returns an error:
+
+```text
+2026/12/30 16:10:24 grepai_search_timing mode=workspace embed_ms=1 dense_ms=2 lexical_ms=1 fallback_ms=1 total_ms=10
+```
+
+The line begins with the local timestamp of the standard Go logger. `grepai_search_timing` is a fixed marker, so the lines can be collected with `grep grepai_search_timing`.
+
+| Field | What it measures |
+|-------|------------------|
+| `mode` | `workspace` for the regular search, `worktree` for a search with the `worktree` parameter |
+| `embed_ms` | Embedding the query |
+| `dense_ms` | The vector leg |
+| `lexical_ms` | The text leg. With `backend: fts5` this is the BM25 query alone; with `backend: native` it is the whole text search |
+| `fallback_ms` | The short-term fallback of the `fts5` backend, which matches terms shorter than 3 characters (see [Hybrid Search](/grepai/hybrid-search/)) |
+| `total_ms` | The whole request inside the handler, from loading the workspace configuration to formatting the result |
+
+- Values are whole milliseconds, truncated. A stage that did not run is reported as `0`, and so is a stage that finished in under a millisecond.
+- Stages that do not run stay at `0`: with hybrid search disabled, `lexical_ms` and `fallback_ms` are `0`; a query without short terms leaves `fallback_ms` at `0`. When the handler returns an error before searching (for example `worktree_indexing`), the four stages are `0` and `total_ms` is the time until the error.
+- Requests rejected before they reach a search handler write no timing line: a missing `query`, or a `format` other than `json` or `toon`. Searches in single-project mode have no timing line either.
+- The line is a log only: the tool result is the same with or without it.
+- The lines go to wherever the process that starts `grepai mcp-serve` sends its stderr. To keep them, capture that stream to a file instead of discarding it.
+
+### Search Requests Do Not Change the Postgres Schema
+
+With the `postgres` backend, the two `grepai_search` modes that read the workspace store — the regular search and a `worktree` search — open the store without creating or altering the schema. They connect to the database and ping it, and send no `CREATE`, `ALTER` or `DROP` statement, not even for the first request in the process. The statements that create and upgrade the schema include `ALTER TABLE chunks ... ADD COLUMN IF NOT EXISTS`, which locks `chunks` exclusively; keeping them out of the search path means a search never waits for that lock and never holds it against the indexer.
+
+The schema belongs to the writers. `grepai watch` and `grepai watch-worktrees` still create and upgrade the schema when they open the store, so a search against a database that no writer has initialized yet fails with a query error instead of creating the tables.
+
+This covers the two `grepai_search` modes only. Every other user of the Postgres store opens it as before, with the constructor that creates or upgrades the schema: `grepai_search` and `grepai_index_status` in single-project mode, the `grepai search` and `grepai status` commands, and the two writers above.
+
+Two things a `worktree` search does besides reading are unchanged: it records the use of the worktree in `grepai_worktree_registry`, and the sync loop that maintains `worktrees_fts.sqlite` creates its tables in that SQLite file. Neither touches the Postgres schema.
+
 ## Troubleshooting
 
 ### Tool not appearing
