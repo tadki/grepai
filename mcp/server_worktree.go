@@ -141,6 +141,10 @@ func wtRewriteFileHeader(content, filePath string) string {
 // search, and recall runs on the worktree's own project id with the existing
 // workspace hybrid config.
 func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	timingStart := time.Now()
+	var legTimings search.Timings
+	defer func() { logSearchTiming("worktree", timingStart, legTimings) }()
+
 	query, err := request.RequireString("query")
 	if err != nil {
 		return mcp.NewToolResultError("query parameter is required"), nil
@@ -198,7 +202,7 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		return mcp.NewToolResultError(fmt.Sprintf("worktree search requires the postgres backend; workspace %q uses %q", ws.Name, ws.Store.Backend)), nil
 	}
 
-	st, err := store.NewWorktreePostgresStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
+	st, err := store.NewWorktreePostgresReadStore(ctx, ws.Store.Postgres.DSN, rootSlash, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to open worktree store: %v", err)), nil
 	}
@@ -231,7 +235,8 @@ func (s *Server) handleWorktreeSearch(ctx context.Context, request mcp.CallToolR
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	searcher := search.NewSearcher(st, emb, sc)
-	results, err := searcher.Search(ctx, query, limit, pathPrefix)
+	var results []store.SearchResult
+	results, legTimings, err = searcher.SearchWithTimings(ctx, query, limit, pathPrefix)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
 	}

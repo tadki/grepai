@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite" // pure-Go sqlite driver (FTS5 enabled)
@@ -79,33 +80,45 @@ func shortTerms(terms []lexicalTerm) []string {
 }
 
 func (f *fts5Lexical) Search(ctx context.Context, query string, limit int, pathPrefix string) ([]store.SearchResult, error) {
+	results, _, _, err := f.searchSplit(ctx, query, limit, pathPrefix)
+	return results, err
+}
+
+// searchSplit runs the unchanged FTS5 pipeline and returns BM25 duration and
+// sub-trigram SubstringSearch fallback duration separately.
+func (f *fts5Lexical) searchSplit(ctx context.Context, query string, limit int, pathPrefix string) ([]store.SearchResult, time.Duration, time.Duration, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	terms := splitLexicalTerms(query)
 	if len(terms) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 
 	var results []store.SearchResult
+	var lexDur, fbDur time.Duration
 	if match := fts5Match(terms); match != "" {
+		t0 := time.Now()
 		rows, err := f.queryFTS(ctx, match, pathPrefix, limit)
+		lexDur = time.Since(t0)
 		if err != nil {
-			return nil, err
+			return nil, lexDur, 0, err
 		}
 		results = rows
 	}
 	if short := shortTerms(terms); len(short) > 0 {
+		t1 := time.Now()
 		fallback, err := f.queryFallback(ctx, short, pathPrefix, limit)
+		fbDur = time.Since(t1)
 		if err != nil {
-			return nil, err
+			return nil, lexDur, fbDur, err
 		}
 		results = dedupeLexical(append(results, fallback...))
 	}
 	if len(results) > limit {
 		results = results[:limit]
 	}
-	return results, nil
+	return results, lexDur, fbDur, nil
 }
 
 func (f *fts5Lexical) queryFTS(ctx context.Context, match, pathPrefix string, limit int) ([]store.SearchResult, error) {

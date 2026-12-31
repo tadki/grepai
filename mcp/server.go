@@ -642,6 +642,10 @@ func workspaceDiscoveryHint(names []string) string {
 
 // handleWorkspaceSearch handles workspace-level search via MCP.
 func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit int, compact bool, format, pathPrefix, workspaceName, projectsStr string) (*mcp.CallToolResult, error) {
+	timingStart := time.Now()
+	var legTimings search.Timings
+	defer func() { logSearchTiming("workspace", timingStart, legTimings) }()
+
 	// Load workspace config
 	wsCfg, err := config.LoadWorkspaceConfig()
 	if err != nil {
@@ -728,7 +732,7 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 		fetchLimit = limit * 4
 	}
 	var results []store.SearchResult
-	results, err = searcher.Search(ctx, query, fetchLimit, fullPathPrefix)
+	results, legTimings, err = searcher.SearchWithTimings(ctx, query, fetchLimit, fullPathPrefix)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
 	}
@@ -1148,7 +1152,7 @@ func (s *Server) createWorkspaceStore(ctx context.Context, ws *config.Workspace)
 
 	switch ws.Store.Backend {
 	case "postgres":
-		return store.NewPostgresStore(ctx, ws.Store.Postgres.DSN, projectID, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
+		return store.NewPostgresReadStore(ctx, ws.Store.Postgres.DSN, projectID, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
 	case "qdrant":
 		collectionName := ws.Store.Qdrant.Collection
 		if collectionName == "" {
