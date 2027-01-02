@@ -38,17 +38,20 @@ func wtFTSPathFor(baselineSqlitePath string) string {
 // grepai_worktree_registry detects which scopes changed, and only changed
 // scopes are re-read and applied in small WAL transactions keyed by rowid
 // (§SEE-1808 D5). The digest is persisted inside the SQLite file so a restart
-// never triggers a full resync.
+// never triggers a full resync. After each sync pass the loop runs a bounded
+// space-maintenance step so retired postings and free pages cannot grow the
+// file without bound.
 type worktreeFTSSyncer struct {
 	dsn          string
 	dbPath       string
 	pollInterval time.Duration
 
-	mu       sync.Mutex // serializes open/syncOnce/stop
+	mu       sync.Mutex // serializes open/syncOnce/maintenance/stop
 	db       *sql.DB    // long-lived write connection (rowid bookkeeping)
 	pool     *pgxpool.Pool
 	digest   map[string]wtFTSDigest
 	stopChan chan struct{}
+	stopOnce sync.Once // closes stopChan once, before stop waits for mu
 	stopped  bool
 	started  bool
 	done     chan struct{}
@@ -58,6 +61,10 @@ type worktreeFTSSyncer struct {
 	// records the generation so a plain restart never re-scans (§SEE-1812
 	// H3 §SPEC-030).
 	healPending bool
+
+	compactFloorStaleBytes int64           // zero falls back to the package defaults
+	compactRatioPermille   int64           // zero falls back to the package default
+	maint                  wtFTSMaintState // space maintenance state (poll loop goroutine)
 }
 
 // wtFtsLedgerGeneration is the current wt_fts_meta ledger generation. A file
@@ -72,12 +79,14 @@ type wtFTSDigest struct {
 
 func newWorktreeFTSSyncer(dsn, dbPath string) *worktreeFTSSyncer {
 	return &worktreeFTSSyncer{
-		dsn:          dsn,
-		dbPath:       dbPath,
-		pollInterval: time.Second,
-		digest:       map[string]wtFTSDigest{},
-		stopChan:     make(chan struct{}),
-		done:         make(chan struct{}),
+		dsn:                    dsn,
+		dbPath:                 dbPath,
+		pollInterval:           time.Second,
+		digest:                 map[string]wtFTSDigest{},
+		stopChan:               make(chan struct{}),
+		done:                   make(chan struct{}),
+		compactFloorStaleBytes: wtFTSCompactFloorStaleBytes,
+		compactRatioPermille:   wtFTSCompactRatioPermille,
 	}
 }
 
@@ -90,39 +99,8 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 		return nil
 	}
 
-	// The lexical file lives next to the baseline one; create the directory
-	// if it is missing so first use does not depend on deployment history.
-	if err := os.MkdirAll(filepath.Dir(s.dbPath), 0o750); err != nil {
-		return fmt.Errorf("failed to create lexical file directory for %s: %w", s.dbPath, err)
-	}
-
-	// busy_timeout lets a writer wait out another connection's brief WAL
-	// write lock instead of failing the sync pass outright.
-	db, err := sql.Open("sqlite", "file:"+s.dbPath+"?_pragma=busy_timeout(3000)")
+	db, err := openWorktreeLexicalFile(ctx, s.dbPath)
 	if err != nil {
-		return fmt.Errorf("failed to open worktree lexical file %s: %w", s.dbPath, err)
-	}
-	// WAL from the very first moment: writers never block readers (§D4).
-	for _, stmt := range []string{
-		`PRAGMA journal_mode=wal`,
-		wtChunksFtsDDL,
-		`CREATE TABLE IF NOT EXISTS wt_fts_meta (chunk_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, rowid INTEGER NOT NULL, sha TEXT NOT NULL)`,
-		`CREATE INDEX IF NOT EXISTS idx_wt_fts_meta_project ON wt_fts_meta(project_id)`,
-		`CREATE TABLE IF NOT EXISTS wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`,
-		`CREATE TABLE IF NOT EXISTS wt_fts_ledger (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL)`,
-	} {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			db.Close()
-			return fmt.Errorf("failed to initialize worktree lexical file %s: %w", s.dbPath, err)
-		}
-	}
-
-	// R1 reshaped wt_sync_digest; a file written before that would fail every
-	// digest query. Detect the old shape and rebuild the bookkeeping table —
-	// losing only the skip-unchanged optimization for one pass, never any
-	// lexical data (§SEE-1808 R2 LOW-4).
-	if err := migrateWtSyncDigestSchema(ctx, db, s.dbPath); err != nil {
-		db.Close()
 		return err
 	}
 
@@ -134,17 +112,95 @@ func (s *worktreeFTSSyncer) open(ctx context.Context) error {
 
 	s.db = db
 	s.pool = pool
-	if err := s.loadDigestLocked(ctx); err != nil {
+	if err := s.loadDigestAndLedgerLocked(ctx); err != nil {
 		s.pool.Close()
 		s.db.Close()
 		s.db = nil
 		return err
 	}
+	return nil
+}
+
+// openWorktreeLexicalFile opens (creating when missing) the lexical SQLite file
+// with its WAL mode, vendor-shaped table and bookkeeping tables, without needing
+// Postgres. Callers own the returned handle. A brand-new file is switched to
+// incremental auto-vacuum before its first table exists, so maintenance can
+// hand freed pages back to the filesystem; an existing file is never rewritten
+// here.
+// wtLexicalFileDSN is how the lexical file is opened. busy_timeout lets a
+// writer wait out another connection's brief WAL write lock instead of failing
+// the sync pass outright; the WAL size limit keeps a merge or vacuum pass from
+// leaving a multi-gigabyte -wal file.
+func wtLexicalFileDSN(dbPath string) string {
+	return "file:" + dbPath + "?_pragma=busy_timeout(3000)&_pragma=journal_size_limit(" + strconv.FormatInt(wtFTSWalSizeLimitBytes, 10) + ")"
+}
+
+// wtLexicalBootstrapStmts brings a lexical file up to the current schema.
+// WAL from the very first moment: writers never block readers (§D4).
+func wtLexicalBootstrapStmts(isNew bool) []string {
+	stmts := []string{`PRAGMA journal_mode=wal`}
+	if isNew {
+		stmts = []string{`PRAGMA auto_vacuum=INCREMENTAL`, `PRAGMA journal_mode=wal`}
+	}
+	return append(stmts,
+		wtChunksFtsDDL,
+		`CREATE TABLE IF NOT EXISTS wt_fts_meta (chunk_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, rowid INTEGER NOT NULL, sha TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_wt_fts_meta_project ON wt_fts_meta(project_id)`,
+		`CREATE TABLE IF NOT EXISTS wt_sync_digest (project_id TEXT PRIMARY KEY, chunk_version INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS wt_fts_ledger (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL)`,
+		wtFTSSpaceDDL,
+		`INSERT OR IGNORE INTO wt_fts_space (id) VALUES (1)`,
+	)
+}
+
+func openWorktreeLexicalFile(ctx context.Context, dbPath string) (*sql.DB, error) {
+	// The lexical file lives next to the baseline one; create the directory
+	// if it is missing so first use does not depend on deployment history.
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		return nil, fmt.Errorf("failed to create lexical file directory for %s: %w", dbPath, err)
+	}
+	isNew, err := wtFTSFileIsNewOrEmpty(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", wtLexicalFileDSN(dbPath))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open worktree lexical file %s: %w", dbPath, err)
+	}
+	// auto_vacuum only reaches the file header when the tables are created on
+	// the same connection that set it, so the whole bootstrap runs pinned.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to pin lexical bootstrap connection for %s: %w", dbPath, err)
+	}
+	for _, stmt := range wtLexicalBootstrapStmts(isNew) {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			_ = conn.Close()
+			db.Close()
+			return nil, fmt.Errorf("failed to initialize worktree lexical file %s: %w", dbPath, err)
+		}
+	}
+	_ = conn.Close()
+
+	// R1 reshaped wt_sync_digest; a file written before that would fail every
+	// digest query. Detect the old shape and rebuild the bookkeeping table —
+	// losing only the skip-unchanged optimization for one pass, never any
+	// lexical data (§SEE-1808 R2 LOW-4).
+	if err := migrateWtSyncDigestSchema(ctx, db, dbPath); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// loadDigestAndLedgerLocked loads the persisted digest and the ledger heal state.
+func (s *worktreeFTSSyncer) loadDigestAndLedgerLocked(ctx context.Context) error {
+	if err := s.loadDigestLocked(ctx); err != nil {
+		return err
+	}
 	generation, err := s.loadLedgerGenerationLocked(ctx)
 	if err != nil {
-		s.pool.Close()
-		s.db.Close()
-		s.db = nil
 		return err
 	}
 	s.healPending = generation < wtFtsLedgerGeneration
@@ -262,7 +318,8 @@ func (s *worktreeFTSSyncer) loadDigestLocked(ctx context.Context) error {
 
 // start launches the background poll loop (one sync pass per pollInterval).
 // It returns immediately; failures inside the loop are logged, never fatal —
-// the next tick retries.
+// the next tick retries. Maintenance uses a context canceled by stopChan or
+// loop exit so stop() interrupts a running VACUUM/merge instead of waiting.
 func (s *worktreeFTSSyncer) start() {
 	s.mu.Lock()
 	if s.stopped || s.db == nil || s.started {
@@ -271,8 +328,10 @@ func (s *worktreeFTSSyncer) start() {
 	}
 	s.started = true
 	s.mu.Unlock()
+	maintCtx, maintCancel := s.newMaintenanceContext()
 	go func() {
 		defer close(s.done)
+		defer maintCancel()
 		ticker := time.NewTicker(s.pollInterval)
 		defer ticker.Stop()
 		for {
@@ -285,12 +344,18 @@ func (s *worktreeFTSSyncer) start() {
 					log.Printf("worktree lexical sync pass failed: %v", err)
 				}
 				cancel()
+				s.maintainStep(maintCtx)
 			}
 		}
 	}()
 }
 
 func (s *worktreeFTSSyncer) stop() {
+	// Signal first, without s.mu: maintenance holds the mutex while its
+	// context cancellation is what makes it release the lock promptly.
+	if s.stopChan != nil {
+		s.stopOnce.Do(func() { close(s.stopChan) })
+	}
 	s.mu.Lock()
 	if s.stopped || s.db == nil {
 		s.mu.Unlock()
@@ -298,16 +363,15 @@ func (s *worktreeFTSSyncer) stop() {
 	}
 	s.stopped = true
 	wasStarted := s.started
-	if s.started {
-		close(s.stopChan)
-	}
 	pool, db := s.pool, s.db
 	s.mu.Unlock()
 
 	if wasStarted {
 		<-s.done // the poll loop exits before its resources are closed
 	}
-	pool.Close()
+	if pool != nil {
+		pool.Close()
+	}
 	db.Close()
 }
 
@@ -327,6 +391,9 @@ func (s *worktreeFTSSyncer) syncOnce(ctx context.Context) error {
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return fmt.Errorf("worktree lexical syncer is not open")
+	}
+	if s.pool == nil {
+		return fmt.Errorf("worktree lexical syncer has no postgres pool")
 	}
 
 	if s.healPending {
@@ -498,124 +565,127 @@ func classifyWtFtsDelta(desired map[string]wtFtsRow, meta map[string]wtFtsMetaRo
 }
 
 // wtDeleteOwnedLexicalRow deletes one scope's lexical row and its ledger row
-// inside the caller's transaction. The rowid is only pointed at chunks_fts
-// when the row there still belongs to this project — a stale ledger rowid
-// whose slot was reused by another scope's row must never delete that other
-// scope's row (§SEE-1812 H3 §SPEC-030); it only drops the stale ledger row.
-func wtDeleteOwnedLexicalRow(ctx context.Context, tx *sql.Tx, projectID string, rowid int64) error {
+// inside the caller's transaction and returns the content byte length of the
+// lexical row it removed (0 when nothing was deleted). The rowid is only
+// pointed at chunks_fts when the row there still belongs to this project — a
+// stale ledger rowid whose slot was reused by another scope's row must never
+// delete that other scope's row (§SEE-1812 H3 §SPEC-030); it only drops the
+// stale ledger row.
+func wtDeleteOwnedLexicalRow(ctx context.Context, tx *sql.Tx, projectID string, rowid int64) (int64, error) {
 	var project string
-	err := tx.QueryRowContext(ctx, `SELECT project FROM chunks_fts WHERE rowid = ?`, rowid).Scan(&project)
+	var contentBytes int64
+	err := tx.QueryRowContext(ctx, `SELECT project, octet_length(content) FROM chunks_fts WHERE rowid = ?`, rowid).Scan(&project, &contentBytes)
+	deletedBytes := int64(0)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// Dangling ledger rowid: the lexical row is already gone.
 	case err != nil:
-		return fmt.Errorf("failed to read lexical row owner (rowid %d) for %q: %w", rowid, projectID, err)
+		return 0, fmt.Errorf("failed to read lexical row owner (rowid %d) for %q: %w", rowid, projectID, err)
 	case project == projectID:
 		if _, err := tx.ExecContext(ctx, `DELETE FROM chunks_fts WHERE rowid = ?`, rowid); err != nil {
-			return fmt.Errorf("failed to delete lexical row (rowid %d) for %q: %w", rowid, projectID, err)
+			return 0, fmt.Errorf("failed to delete lexical row (rowid %d) for %q: %w", rowid, projectID, err)
 		}
+		deletedBytes = contentBytes
 	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM wt_fts_meta WHERE project_id = ? AND rowid = ?`, projectID, rowid); err != nil {
-		return fmt.Errorf("failed to delete lexical ledger row (rowid %d) for %q: %w", rowid, projectID, err)
+		return 0, fmt.Errorf("failed to delete lexical ledger row (rowid %d) for %q: %w", rowid, projectID, err)
+	}
+	return deletedBytes, nil
+}
+
+// wtFtsWriteBatchSize bounds the rows one lexical write transaction touches.
+const wtFtsWriteBatchSize = 500
+
+// inWtFtsBatches calls fn on consecutive slices of at most wtFtsWriteBatchSize
+// items and stops at the first failing batch.
+func inWtFtsBatches[T any](items []T, fn func(batch []T) error) error {
+	for start := 0; start < len(items); start += wtFtsWriteBatchSize {
+		end := min(start+wtFtsWriteBatchSize, len(items))
+		if err := fn(items[start:end]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// applyWtFtsDelta writes the classified delta in transactions of at most 500
-// rows. Deletes go first, in rowid batches — a rewrite is delete+insert, so
-// the delete pass must land before the insert pass re-adds the key.
-func (s *worktreeFTSSyncer) applyWtFtsDelta(ctx context.Context, projectID string, inserts, updates []wtFtsRow, deletes []int64) error {
-	writeBatch := func(fn func(tx *sql.Tx) error) error {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("failed to begin lexical batch for %q: %w", projectID, err)
-		}
-		if err := fn(tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("failed to commit lexical batch for %q: %w", projectID, err)
-		}
-		return nil
+// writeLexicalBatch runs fn in one transaction; op names it in errors.
+func (s *worktreeFTSSyncer) writeLexicalBatch(ctx context.Context, projectID, op string, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin %s for %q: %w", op, projectID, err)
 	}
-
-	const batchCap = 500
-	for start := 0; start < len(deletes); start += batchCap {
-		end := start + batchCap
-		if end > len(deletes) {
-			end = len(deletes)
-		}
-		batch := deletes[start:end]
-		if err := writeBatch(func(tx *sql.Tx) error {
-			for _, rowid := range batch {
-				if err := wtDeleteOwnedLexicalRow(ctx, tx, projectID, rowid); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
 	}
-
-	applyRow := func(tx *sql.Tx, r wtFtsRow) (int64, error) {
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			r.id, r.filePath, r.startLine, r.endLine, projectID, r.content)
-		if err != nil {
-			return 0, fmt.Errorf("failed to insert lexical row %q for %q: %w", r.id, projectID, err)
-		}
-		rowid, err := res.LastInsertId()
-		if err != nil {
-			return 0, fmt.Errorf("failed to read lexical rowid for %q: %w", r.id, err)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO wt_fts_meta (chunk_key, project_id, rowid, sha) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(chunk_key) DO UPDATE SET rowid = excluded.rowid, sha = excluded.sha`,
-			r.id, projectID, rowid, r.sha); err != nil {
-			return 0, fmt.Errorf("failed to bookkeep lexical row %q for %q: %w", r.id, projectID, err)
-		}
-		return rowid, nil
-	}
-
-	for start := 0; start < len(updates); start += batchCap {
-		end := start + batchCap
-		if end > len(updates) {
-			end = len(updates)
-		}
-		batch := updates[start:end]
-		if err := writeBatch(func(tx *sql.Tx) error {
-			for _, r := range batch {
-				if _, err := applyRow(tx, r); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	for start := 0; start < len(inserts); start += batchCap {
-		end := start + batchCap
-		if end > len(inserts) {
-			end = len(inserts)
-		}
-		batch := inserts[start:end]
-		if err := writeBatch(func(tx *sql.Tx) error {
-			for _, r := range batch {
-				if _, err := applyRow(tx, r); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit %s for %q: %w", op, projectID, err)
 	}
 	return nil
+}
+
+// insertWtFtsLexicalRow adds one lexical row and its bookkeeping row.
+func insertWtFtsLexicalRow(ctx context.Context, tx *sql.Tx, projectID string, r wtFtsRow) error {
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO chunks_fts (chunk_key, file_path, start_line, end_line, project, content)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		r.id, r.filePath, r.startLine, r.endLine, projectID, r.content)
+	if err != nil {
+		return fmt.Errorf("failed to insert lexical row %q for %q: %w", r.id, projectID, err)
+	}
+	rowid, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("failed to read lexical rowid for %q: %w", r.id, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO wt_fts_meta (chunk_key, project_id, rowid, sha) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(chunk_key) DO UPDATE SET rowid = excluded.rowid, sha = excluded.sha`,
+		r.id, projectID, rowid, r.sha); err != nil {
+		return fmt.Errorf("failed to bookkeep lexical row %q for %q: %w", r.id, projectID, err)
+	}
+	return nil
+}
+
+// deleteWtFtsLexicalRows removes one batch of lexical rows by their bookkept
+// rowids and accounts the content bytes inside the same transaction.
+func deleteWtFtsLexicalRows(ctx context.Context, tx *sql.Tx, projectID string, rowids []int64) error {
+	var deletedBytes int64
+	for _, rowid := range rowids {
+		n, err := wtDeleteOwnedLexicalRow(ctx, tx, projectID, rowid)
+		if err != nil {
+			return err
+		}
+		deletedBytes += n
+	}
+	return wtFTSAccountDeletedTx(ctx, tx, deletedBytes)
+}
+
+// applyWtFtsDelta writes the classified delta in transactions of at most 500
+// rows. Deletes go first, in rowid batches — a rewrite is delete+insert, so the
+// delete pass must land before the insert pass re-adds the key.
+func (s *worktreeFTSSyncer) applyWtFtsDelta(ctx context.Context, projectID string, inserts, updates []wtFtsRow, deletes []int64) error {
+	if err := inWtFtsBatches(deletes, func(batch []int64) error {
+		return s.writeLexicalBatch(ctx, projectID, "lexical batch", func(tx *sql.Tx) error {
+			return deleteWtFtsLexicalRows(ctx, tx, projectID, batch)
+		})
+	}); err != nil {
+		return err
+	}
+	insertBatch := func(batch []wtFtsRow) error {
+		return s.writeLexicalBatch(ctx, projectID, "lexical batch", func(tx *sql.Tx) error {
+			for _, r := range batch {
+				if err := insertWtFtsLexicalRow(ctx, tx, projectID, r); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err := inWtFtsBatches(updates, insertBatch); err != nil {
+		return err
+	}
+	return inWtFtsBatches(inserts, insertBatch)
 }
 
 // removeScopeLocked deletes every lexical row and meta row of one scope.
@@ -638,26 +708,15 @@ func (s *worktreeFTSSyncer) removeScopeLocked(ctx context.Context, projectID str
 		return fmt.Errorf("failed to iterate lexical meta for removed scope %q: %w", projectID, err)
 	}
 
-	const batchCap = 500
-	for start := 0; start < len(rowids); start += batchCap {
-		end := start + batchCap
-		if end > len(rowids) {
-			end = len(rowids)
-		}
-		batch := rowids[start:end]
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("failed to begin lexical cleanup for %q: %w", projectID, err)
-		}
-		for _, rowid := range batch {
-			if err := wtDeleteOwnedLexicalRow(ctx, tx, projectID, rowid); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("failed to delete lexical row (rowid %d) for removed scope %q: %w", rowid, projectID, err)
+	if err := inWtFtsBatches(rowids, func(batch []int64) error {
+		return s.writeLexicalBatch(ctx, projectID, "lexical cleanup", func(tx *sql.Tx) error {
+			if err := deleteWtFtsLexicalRows(ctx, tx, projectID, batch); err != nil {
+				return fmt.Errorf("failed to delete lexical rows for removed scope %q: %w", projectID, err)
 			}
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("failed to commit lexical cleanup for %q: %w", projectID, err)
-		}
+			return nil
+		})
+	}); err != nil {
+		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM wt_fts_meta WHERE project_id = ?`, projectID); err != nil {
 		return fmt.Errorf("failed to clear lexical meta for removed scope %q: %w", projectID, err)
