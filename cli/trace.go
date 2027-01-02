@@ -238,7 +238,7 @@ func runTraceCallers(cmd *cobra.Command, args []string) error {
 	}
 
 	// Initialize symbol store
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		if traceUI {
 			return showTraceActionCardUIError(
@@ -401,7 +401,7 @@ func runTraceCallees(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		if traceUI {
 			return showTraceActionCardUIError(
@@ -547,7 +547,7 @@ func runTraceGraph(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		if traceUI {
 			return showTraceActionCardUIError(
@@ -642,7 +642,7 @@ func enrichTraceWithRPG(projectRoot string, cfg *config.Config, result *trace.Tr
 	}
 
 	ctx := context.Background()
-	rpgStore := rpg.NewGOBRPGStore(config.GetRPGIndexPath(projectRoot))
+	rpgStore := rpg.NewReadOnlyGOBRPGStore(config.GetRPGIndexPath(projectRoot))
 	if err := rpgStore.Load(ctx); err != nil {
 		return // best-effort
 	}

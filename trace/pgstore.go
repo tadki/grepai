@@ -50,6 +50,16 @@ func NewPostgresSymbolStore(ctx context.Context, dsn, workspace, project string)
 	}, nil
 }
 
+// WorkspaceName returns the workspace this store serves (WorkspaceScope).
+func (s *PostgresSymbolStore) WorkspaceName() string {
+	return s.workspace
+}
+
+// ProjectName returns the project this store serves (WorkspaceScope).
+func (s *PostgresSymbolStore) ProjectName() string {
+	return s.project
+}
+
 // Load reads the index from the shared store. A missing row leaves the store
 // empty (first run on a fresh workspace), mirroring a missing gob file.
 func (s *PostgresSymbolStore) Load(ctx context.Context) error {
