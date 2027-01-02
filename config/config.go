@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/yoanbernabeu/grepai/git"
 	"gopkg.in/yaml.v3"
@@ -73,6 +72,14 @@ type Config struct {
 	Update            UpdateConfig    `yaml:"update"`
 	Ignore            []string        `yaml:"ignore"`
 	ExternalGitignore string          `yaml:"external_gitignore,omitempty"`
+	Security          SecurityConfig  `yaml:"security"`
+}
+
+// SecurityConfig holds the mandatory secret-deny layer's opt-in exemptions.
+// Allow entries are exact project-relative paths (no globs); the default is
+// empty, meaning every default deny pattern applies unconditionally.
+type SecurityConfig struct {
+	Allow []string `yaml:"allow"`
 }
 
 // UpdateConfig holds auto-update settings
@@ -91,9 +98,54 @@ type DedupConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+// Hybrid search backends. "native" is the in-process text leg (GetAllChunks +
+// substring scorer, the upstream behavior); "fts5" fuses the dense leg with a
+// local SQLite FTS5 BM25 index (trigram tokenizer, CJK-friendly) plus a
+// short-term postgres substring fallback — the workspace-grade backend.
+const (
+	HybridBackendNative = "native"
+	HybridBackendFTS5   = "fts5"
+
+	// DefaultRRFK is the RRF constant used when hybrid.k is unset.
+	DefaultRRFK = float32(60)
+)
+
 type HybridConfig struct {
 	Enabled bool    `yaml:"enabled"`
 	K       float32 `yaml:"k"` // RRF constant (default: 60)
+	// Backend selects the lexical leg: "native" (default, upstream behavior)
+	// or "fts5" (local SQLite BM25 index; required for workspace mode where
+	// GetAllChunks-per-query is not viable).
+	Backend string `yaml:"backend,omitempty"`
+	// SqlitePath is the FTS5 index path for the fts5 backend. Empty resolves
+	// to ~/.cache/grepai-hybrid/<workspace>_fts.sqlite (workspace mode) or
+	// ~/.cache/grepai-hybrid/project_fts.sqlite (single-project mode).
+	SqlitePath string `yaml:"sqlite_path,omitempty"`
+}
+
+// EffectiveK returns the RRF constant with the default applied.
+func (c HybridConfig) EffectiveK() float32 {
+	if c.K > 0 {
+		return c.K
+	}
+	return DefaultRRFK
+}
+
+// DefaultHybridSqlitePath returns the default FTS5 index location for a
+// workspace: ~/.cache/grepai-hybrid/<lowercased-workspace>_fts.sqlite. An
+// empty workspace name (single-project hybrid) maps to project_fts.sqlite.
+// Returns "" when the home directory cannot be resolved; the search layer
+// surfaces a clear configuration error in that case.
+func DefaultHybridSqlitePath(workspace string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	name := strings.ToLower(strings.TrimSpace(workspace))
+	if name == "" {
+		name = "project"
+	}
+	return filepath.Join(home, ".cache", "grepai-hybrid", name+"_fts.sqlite")
 }
 
 type BoostConfig struct {
@@ -316,12 +368,11 @@ func (c *FrameworkFeatureConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type WatchConfig struct {
-	DebounceMs                  int       `yaml:"debounce_ms"`
-	LastIndexTime               time.Time `yaml:"last_index_time,omitempty"`
-	RPGPersistIntervalMs        int       `yaml:"rpg_persist_interval_ms,omitempty"`
-	RPGDerivedDebounceMs        int       `yaml:"rpg_derived_debounce_ms,omitempty"`
-	RPGFullReconcileIntervalSec int       `yaml:"rpg_full_reconcile_interval_sec,omitempty"`
-	RPGMaxDirtyFilesPerBatch    int       `yaml:"rpg_max_dirty_files_per_batch,omitempty"`
+	DebounceMs                  int `yaml:"debounce_ms"`
+	RPGPersistIntervalMs        int `yaml:"rpg_persist_interval_ms,omitempty"`
+	RPGDerivedDebounceMs        int `yaml:"rpg_derived_debounce_ms,omitempty"`
+	RPGFullReconcileIntervalSec int `yaml:"rpg_full_reconcile_interval_sec,omitempty"`
+	RPGMaxDirtyFilesPerBatch    int `yaml:"rpg_max_dirty_files_per_batch,omitempty"`
 	// DiscoverWorktrees controls automatic discovery (and watching) of linked
 	// git worktrees. A pointer is used so that configs without the key keep
 	// the historical default (enabled). Only the main worktree's config is
@@ -469,6 +520,7 @@ func DefaultConfig() *Config {
 			EnabledLanguages: []string{
 				".go", ".js", ".ts", ".jsx", ".tsx", ".vue", ".py", ".php",
 				".lua",
+				".gd", // GDScript (Godot)
 				".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".hxx",
 				".rs", ".zig", ".cs", ".java",
 				".fs", ".fsx", ".fsi", // F#
@@ -706,6 +758,16 @@ func (c *Config) Save(projectRoot string) error {
 	}
 
 	configPath := GetConfigPath(projectRoot)
+	if existing, readErr := os.ReadFile(configPath); readErr == nil {
+		merged, mergeErr := mergePreservingComments(existing, data)
+		if mergeErr != nil {
+			return fmt.Errorf("failed to merge into existing config: %w", mergeErr)
+		}
+		data = merged
+	} else if !os.IsNotExist(readErr) {
+		return fmt.Errorf("failed to read existing config file: %w", readErr)
+	}
+
 	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
@@ -799,6 +861,13 @@ func autoInitFromMainWorktree(worktreeRoot, mainWorktree string) error {
 	_ = copyFileIfExists(
 		filepath.Join(mainGrepai, "symbols.gob"),
 		filepath.Join(localGrepai, "symbols.gob"),
+	)
+
+	// Copy watch_state.yaml so the seeded index keeps its mtime bookkeeping
+	// (best-effort: a main worktree without one simply starts fresh).
+	_ = copyFileIfExists(
+		filepath.Join(mainGrepai, WatchStateFileName),
+		filepath.Join(localGrepai, WatchStateFileName),
 	)
 
 	// Ensure .grepai/ is in .gitignore

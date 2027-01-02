@@ -81,6 +81,7 @@ The watcher indexes files with these extensions:
 | Python | `.py` |
 | PHP | `.php` |
 | Lua | `.lua` |
+| GDScript | `.gd` |
 | Rust | `.rs` |
 | C/C++ | `.c`, `.cpp`, `.h`, `.hpp`, `.cc`, `.cxx`, `.hxx` |
 | Zig | `.zig` |
@@ -158,6 +159,22 @@ watch:
 ```
 
 To watch only the main worktree, set `discover_worktrees: false` in the **main worktree's** config — see [Git Worktrees](/grepai/git-worktrees/#disabling-worktree-discovery).
+
+### Watch State and Configuration
+
+The watcher treats `.grepai/config.yaml` as user-owned configuration and never rewrites it. The file is safe to track in Git without watcher runs creating runtime changes.
+
+The last-index timestamp is stored separately in each project's `.grepai/watch_state.yaml`:
+
+```yaml
+last_index_time: 2026-12-03T03:30:00+08:00
+```
+
+This runtime file contains only `last_index_time`, which supports the mtime fast path that skips unchanged files. Both single-project and workspace watchers use the same per-project location. Treat it like the other generated files in `.grepai/` and keep it out of version control.
+
+A legacy `watch.last_index_time` entry in `.grepai/config.yaml` still loads with the rest of the configuration, but watch neither reads nor writes it. It can be left in place; no migration is required.
+
+In workspace mode, a project without `.grepai/config.yaml` does not get one generated. Its watcher timestamp is still written to `.grepai/watch_state.yaml`.
 
 ### Persistence
 
@@ -338,7 +355,22 @@ grepai watch --workspace my-fullstack --status
 
 # Stop workspace watcher
 grepai watch --workspace my-fullstack --stop
+
+# Watch only selected projects (repeatable flag)
+grepai watch --workspace my-fullstack --project frontend --project api
 ```
+
+#### Selective Watching with `--project`
+
+`--project` is repeatable and filters the workspace's projects before any
+path existence check, so an unselected project with a missing path cannot
+block startup. Omitting `--project` keeps the default behavior of watching
+every project. Unknown or duplicate names fail with an error that lists the
+known project names, and `--project` requires `--workspace` — it is a
+workspace-scoped filter, not a standalone mode. Every selected project must
+initialize fully (config, store, embedder, symbols, RPG, initial scan) or
+the watcher exits with an error naming the project, stage and reason; a
+selected project is never silently skipped.
 
 #### How Workspace Watching Differs
 
@@ -348,7 +380,7 @@ grepai watch --workspace my-fullstack --stop
 | Store/embedder | Per-project settings | Shared workspace settings |
 | Chunking/ignore | Per-project | Per-project (each project keeps its own) |
 | File path format | `src/App.tsx` | `workspace/project/src/App.tsx` |
-| Symbol storage | `.grepai/symbols.gob` | Per-project `.grepai/symbols.gob` |
+| Symbol storage | `.grepai/symbols.gob` | Shared store for Postgres-backed workspaces; per-project `.grepai/symbols.gob` otherwise |
 | Log file | `grepai-watch.log` | `grepai-workspace-{name}.log` |
 
 #### Coexistence

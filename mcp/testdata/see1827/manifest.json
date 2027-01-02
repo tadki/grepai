@@ -1,0 +1,58 @@
+{
+  "model": "qwen3-embedding:0.6b",
+  "endpoint": "http://192.168.1.210:11434/api/embeddings",
+  "dimensions": 1024,
+  "corpus_count": 1024,
+  "query_count": 48,
+  "vector_layout": "little-endian float32; first 1024 corpus vectors (corpus_texts.json order), then 48 query vectors (queries.json order)",
+  "vectors_sha256": "4ff3a295ad25400c36c7657643d1b89e91fc1a3afec40bbddf7cf99f336ceb5b",
+  "vectors_bytes": 4390912,
+  "segmented_fetch_http_attempts_exact": 1072,
+  "segmented_fetch_http_success_exact": 1072,
+  "prior_probe_http_calls": 1,
+  "prior_killed_script_http_calls_estimate_range": [
+    1200,
+    1450
+  ],
+  "prior_killed_script_note": "first 580s-timeout run logged progress every 200 successes (last log 1200/2048) and did not persist partial vectors or per-attempt counter; bounded between 1200 and ~1450 including any retries",
+  "total_http_embedding_calls_to_210_estimate": {
+    "lower_bound": 2273,
+    "upper_bound": 2523,
+    "budget_cap": 5000,
+    "within_budget": true
+  },
+  "project_sampling": {
+    "king-of-likes": {
+      "pool": 2962,
+      "picked": 256,
+      "stride": 11
+    },
+    "godot-qa-toolkit": {
+      "pool": 6491,
+      "picked": 256,
+      "stride": 25
+    },
+    "dev-forge": {
+      "pool": 518,
+      "picked": 192,
+      "stride": 2
+    },
+    "godot-mcp": {
+      "pool": 621,
+      "picked": 128,
+      "stride": 4
+    },
+    "dev-forge-assets": {
+      "pool": 530,
+      "picked": 64,
+      "stride": 8
+    },
+    "grepai": {
+      "pool": 2078,
+      "picked": 128,
+      "stride": 16
+    }
+  },
+  "corpus_text_source": "local 105 workdir checkouts only (no 210 files or Postgres touched); chunk header File: <project>/<rel>\\n\\n + 1800-char slice step 1450",
+  "qa_rule": "QA reruns use these committed fixed files and MUST NOT call 210; TestSEE1827Repro* never contacts 210."
+}

@@ -107,3 +107,28 @@ type EmbeddingCache interface {
 	// Returns (vector, true, nil) if found, (nil, false, nil) if not found.
 	LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error)
 }
+
+// BatchEmbeddingCache is an optional interface a VectorStore can provide to
+// let the indexer resolve a whole batch of content hashes with one query.
+// When a store implements it, lookupCachedEmbeddings prefers this over the
+// per-hash EmbeddingCache interface; stores without it keep the original
+// per-chunk path.
+type BatchEmbeddingCache interface {
+	// LookupByContentHashes returns the embedding vectors for every requested
+	// content hash that is cached. Missing hashes are simply absent from the
+	// returned map. An empty hash slice must not issue any query.
+	LookupByContentHashes(ctx context.Context, hashes []string) (map[string][]float32, error)
+}
+
+// SubstringSearcher is an optional interface for stores that can answer
+// lexical substring queries directly (postgres position() scan). The hybrid
+// search fts5 backend uses it as the fallback channel for query terms shorter
+// than the FTS5 trigram minimum (e.g. 2-char CJK terms). Stores without the
+// capability simply don't implement it; hybrid search skips the fallback.
+type SubstringSearcher interface {
+	// SubstringSearch returns chunks whose content contains ANY of the terms
+	// (case-insensitive), ranked by how many terms they contain. pathPrefix
+	// scopes the scan to file paths starting with it; projects (workspace
+	// project segment of file_path) filters to the given set; both may be empty.
+	SubstringSearch(ctx context.Context, terms []string, projects []string, pathPrefix string, limit int) ([]SearchResult, error)
+}

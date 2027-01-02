@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/indexer"
 	"github.com/yoanbernabeu/grepai/store"
 	"github.com/yoanbernabeu/grepai/trace"
@@ -62,7 +61,7 @@ func TestRunInitialScan_SkipsSymbolExtractionWhenContentHashMatches(t *testing.T
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -106,7 +105,7 @@ func TestRunInitialScan_SkipsSymbolExtractionWhenContentHashMatches(t *testing.T
 		t.Fatalf("failed to seed symbol store: %v", err)
 	}
 
-	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil); err != nil {
+	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil, false); err != nil {
 		t.Fatalf("runInitialScan failed: %v", err)
 	}
 
@@ -137,7 +136,7 @@ func TestRunInitialScan_SkipsIndexedFileByLastIndexTime(t *testing.T) {
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -179,7 +178,7 @@ func TestRunInitialScan_SkipsIndexedFileByLastIndexTime(t *testing.T) {
 	}
 
 	lastIndexTime := time.Now().Add(1 * time.Hour)
-	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, lastIndexTime, true, nil, nil); err != nil {
+	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, lastIndexTime, true, nil, nil, false); err != nil {
 		t.Fatalf("runInitialScan failed: %v", err)
 	}
 
@@ -214,7 +213,7 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -252,7 +251,6 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("failed to seed symbol store: %v", err)
 	}
 
-	cfg := config.DefaultConfig()
 	lastWrite := time.Time{}
 	handleFileEvent(
 		ctx,
@@ -264,7 +262,6 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		nil,
 		[]string{".go"},
 		projectRoot,
-		cfg,
 		&lastWrite,
 		nil,
 		watcher.FileEvent{Type: watcher.EventModify, Path: "main.go"},
@@ -284,8 +281,8 @@ func TestHandleFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("expected no new symbol extraction for unchanged file, got %d", len(realSymbols))
 	}
 
-	if !cfg.Watch.LastIndexTime.IsZero() {
-		t.Fatalf("expected config last index time to remain zero on skip, got %v", cfg.Watch.LastIndexTime)
+	if _, err := os.Stat(filepath.Join(projectRoot, ".grepai", "watch_state.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("unchanged-file skip must not write a watch state file, stat err=%v", err)
 	}
 }
 
@@ -315,7 +312,7 @@ func TestHandleWorkspaceFileEvent_SkipsUnchangedFile(t *testing.T) {
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectPath, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectPath, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -348,10 +345,9 @@ func TestHandleWorkspaceFileEvent_SkipsUnchangedFile(t *testing.T) {
 	chunker := indexer.NewChunker(512, 64)
 	idx := indexer.NewIndexer(projectPath, wrappedStore, emb, chunker, scanner, time.Time{})
 	extractor := trace.NewRegexExtractor()
-	cfg := config.DefaultConfig()
 	var lastConfigWrite time.Time
 
-	handleFileEvent(ctx, idx, scanner, extractor, nil, nil, wrappedStore, nil, projectPath, cfg, &lastConfigWrite, nil, watcher.FileEvent{
+	handleFileEvent(ctx, idx, scanner, extractor, nil, nil, wrappedStore, nil, projectPath, &lastConfigWrite, nil, watcher.FileEvent{
 		Type: watcher.EventModify,
 		Path: "proj/main.go",
 	}, nil, nil)
@@ -369,87 +365,15 @@ func TestHandleWorkspaceFileEvent_SkipsUnchangedFile(t *testing.T) {
 	}
 }
 
-func TestHandleFileEvent_IndexesChangedFileAndUpdatesSymbols(t *testing.T) {
-	ctx := context.Background()
-	projectRoot := t.TempDir()
-
-	srcPath := filepath.Join(projectRoot, "main.go")
-	srcContent := "package main\n\nfunc real() {}\n"
-	if err := os.WriteFile(srcPath, []byte(srcContent), 0644); err != nil {
-		t.Fatalf("failed to create source file: %v", err)
-	}
-
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
-	if err != nil {
-		t.Fatalf("failed to create ignore matcher: %v", err)
-	}
-
-	emb := &countingEmbedder{}
-	scanner := indexer.NewScanner(projectRoot, ignoreMatcher)
-	chunker := indexer.NewChunker(512, 50)
-	vecStore := store.NewGOBStore(filepath.Join(projectRoot, "index.gob"))
-	idx := indexer.NewIndexer(projectRoot, vecStore, emb, chunker, scanner, time.Time{})
-
-	// Seed old hash to force NeedsReindex == true.
-	fileInfo, err := scanner.ScanFile("main.go")
-	if err != nil || fileInfo == nil {
-		t.Fatalf("failed to scan source file: %v", err)
-	}
-	if err := vecStore.SaveDocument(ctx, store.Document{
-		Path:    "main.go",
-		Hash:    "old-hash",
-		ModTime: time.Unix(fileInfo.ModTime, 0),
-	}); err != nil {
-		t.Fatalf("failed to seed old document: %v", err)
-	}
-
-	symbolStore := trace.NewGOBSymbolStore(filepath.Join(projectRoot, "symbols.gob"))
-	defer symbolStore.Close()
-
-	cfg := config.DefaultConfig()
-	lastWrite := time.Time{}
-	handleFileEvent(
-		ctx,
-		idx,
-		scanner,
-		trace.NewRegexExtractor(),
-		symbolStore,
-		nil,
-		nil,
-		[]string{".go"},
-		projectRoot,
-		cfg,
-		&lastWrite,
-		nil,
-		watcher.FileEvent{Type: watcher.EventModify, Path: "main.go"},
-		nil,
-		nil,
-	)
-
-	if emb.embedCalls == 0 && emb.embedBatchCalls == 0 {
-		t.Fatal("expected changed file to trigger embedding")
-	}
-	if cfg.Watch.LastIndexTime.IsZero() {
-		t.Fatal("expected changed file to update config last index time")
-	}
-	if lastWrite.IsZero() {
-		t.Fatal("expected last config write timestamp to be updated")
-	}
-
-	realSymbols, err := symbolStore.LookupSymbol(ctx, "real")
-	if err != nil {
-		t.Fatalf("failed to lookup real symbol: %v", err)
-	}
-	if len(realSymbols) == 0 {
-		t.Fatal("expected symbols to be extracted and saved for changed file")
-	}
-}
-
+// TestHandleFileEvent_IndexesChangedFileAndUpdatesSymbols was rewritten for
+// SEE-1693 and moved to watch_see1693_test.go as
+// TestSee1693HandleFileEvent_IndexesChangedFileAndAdvancesState: the runtime
+// timestamp now advances watch_state.yaml instead of config.yaml.
 func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 	ctx := context.Background()
 	projectRoot := t.TempDir()
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -481,7 +405,6 @@ func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 		t.Fatalf("failed to seed symbol store: %v", err)
 	}
 
-	cfg := config.DefaultConfig()
 	lastWrite := time.Time{}
 	handleFileEvent(
 		ctx,
@@ -493,7 +416,6 @@ func TestHandleFileEvent_DeleteRemovesIndexAndSymbols(t *testing.T) {
 		nil,
 		[]string{".go"},
 		projectRoot,
-		cfg,
 		&lastWrite,
 		nil,
 		watcher.FileEvent{Type: watcher.EventDelete, Path: "main.go"},
@@ -592,7 +514,7 @@ func TestRunInitialScan_ReExtractsWhenExtractorVersionDiffers(t *testing.T) {
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -624,7 +546,7 @@ func TestRunInitialScan_ReExtractsWhenExtractorVersionDiffers(t *testing.T) {
 	}
 
 	extractor := trace.NewRegexExtractor()
-	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil); err != nil {
+	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil, false); err != nil {
 		t.Fatalf("runInitialScan failed: %v", err)
 	}
 
@@ -661,7 +583,7 @@ func TestRunInitialScan_ReExtractsWhenExtractorVersionIsMissing(t *testing.T) {
 		t.Fatalf("failed to create source file: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -692,7 +614,7 @@ func TestRunInitialScan_ReExtractsWhenExtractorVersionIsMissing(t *testing.T) {
 	}
 
 	extractor := trace.NewRegexExtractor()
-	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil); err != nil {
+	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, time.Time{}, true, nil, nil, false); err != nil {
 		t.Fatalf("runInitialScan failed: %v", err)
 	}
 
@@ -728,7 +650,7 @@ func TestRunInitialScan_ReExtractsWhenMtimeFastPathHitsStaleVersion(t *testing.T
 		t.Fatalf("failed to backdate source mtime: %v", err)
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "")
+	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, []string{}, "", nil)
 	if err != nil {
 		t.Fatalf("failed to create ignore matcher: %v", err)
 	}
@@ -767,7 +689,7 @@ func TestRunInitialScan_ReExtractsWhenMtimeFastPathHitsStaleVersion(t *testing.T
 	}
 
 	extractor := trace.NewRegexExtractor()
-	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, lastIndexTime, true, nil, nil); err != nil {
+	if _, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, []string{".go"}, lastIndexTime, true, nil, nil, false); err != nil {
 		t.Fatalf("runInitialScan failed: %v", err)
 	}
 

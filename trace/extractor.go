@@ -31,7 +31,7 @@ func (e *RegexExtractor) Mode() string {
 // invalidates every persisted RegexExtractor symbol cache entry on the
 // next scan, forcing fresh extraction. Use semver-ish strings ("regex-v2",
 // "regex-v2-lua-funcs") so the bump intent is visible in diffs.
-const regexExtractorVersion = "regex-v1"
+const regexExtractorVersion = "regex-v6-gdscript"
 
 // Version returns the extractor's signature used for dedup
 // invalidation. See SymbolExtractor.Version.
@@ -215,7 +215,7 @@ func (e *RegexExtractor) ExtractReferences(ctx context.Context, filePath string,
 		}
 	}
 
-	refs = append(refs, e.extractLanguageSpecificReferences(filePath, content, lines, patterns, functionBoundaries)...)
+	refs = append(refs, e.extractLanguageSpecificReferences(filePath, content, lines, patterns, functionBoundaries, ignored)...)
 
 	return dedupeReferences(refs), nil
 }
@@ -232,7 +232,7 @@ func getReferenceScanContent(content string, patterns *LanguagePatterns, ignored
 }
 
 // extractLanguageSpecificReferences runs supplemental reference extraction for specific languages.
-func (e *RegexExtractor) extractLanguageSpecificReferences(filePath string, content string, lines []string, patterns *LanguagePatterns, functionBoundaries []functionBoundary) []Reference {
+func (e *RegexExtractor) extractLanguageSpecificReferences(filePath string, content string, lines []string, patterns *LanguagePatterns, functionBoundaries []functionBoundary, ignored []bool) []Reference {
 	if patterns == nil {
 		return nil
 	}
@@ -242,9 +242,123 @@ func (e *RegexExtractor) extractLanguageSpecificReferences(filePath string, cont
 		return e.extractJSPropertyReferences(filePath, content, lines, functionBoundaries)
 	case "lua":
 		return e.extractLuaBracketKeyReferences(filePath, content, lines, patterns, functionBoundaries)
+	case "gdscript":
+		return e.extractGDScriptPropertyReferences(filePath, content, lines, functionBoundaries, ignored)
 	default:
 		return nil
 	}
+}
+
+var (
+	gdPropertyReadRe  = regexp.MustCompile(`\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	gdPropertyWriteRe = regexp.MustCompile(`\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%])?=`)
+)
+
+// gdBuiltinRoots filters property chains rooted at engine singletons and
+// built-in classes (Vector2.ZERO, Engine.max_fps) — they can never resolve to
+// project properties.
+var gdBuiltinRoots = map[string]bool{
+	// Engine singletons
+	"Engine": true, "Input": true, "InputMap": true, "OS": true, "Time": true,
+	"Performance": true, "DisplayServer": true, "RenderingServer": true,
+	"PhysicsServer": true, "PhysicsServer2D": true, "PhysicsServer3D": true,
+	"AudioServer": true, "NavigationServer": true, "TranslationServer": true,
+	"XRServer": true, "ResourceLoader": true, "ResourceSaver": true,
+	"WorkerThreadPool": true, "ProjectSettings": true, "ClassDB": true,
+	"JSON": true, "Marshalls": true, "EngineDebugger": true,
+	// Math / geometry built-ins
+	"Vector2": true, "Vector2i": true, "Vector3": true, "Vector3i": true,
+	"Vector4": true, "Vector4i": true, "Color": true, "Rect2": true,
+	"Rect2i": true, "Transform2D": true, "Transform3D": true, "Basis": true,
+	"Quaternion": true, "AABB": true, "Plane": true, "Projection": true,
+	// Common scene / resource classes used as statics or chained roots
+	"Node": true, "Node2D": true, "Node3D": true, "Control": true,
+	"CanvasItem": true, "Resource": true, "PackedScene": true, "Image": true,
+	"ImageTexture": true, "Texture2D": true, "Shader": true, "Material": true,
+	"ShaderMaterial": true, "SceneTree": true, "Viewport": true, "Window": true,
+	"Tween": true, "Timer": true, "FileAccess": true, "DirAccess": true,
+	"Callable": true, "Signal": true, "Dictionary": true, "Array": true,
+	"String": true, "StringName": true, "NodePath": true, "RID": true,
+	"Object": true, "RefCounted": true, "Thread": true, "Mutex": true,
+	"RandomNumberGenerator": true, "InputEvent": true, "InputEventKey": true,
+	"InputEventMouseButton": true, "InputEventMouseMotion": true,
+}
+
+// extractGDScriptPropertyReferences extracts obj.property data references
+// (reads and writes), mirroring extractJSPropertyReferences. Bare same-class
+// accesses (var_name = x inside the declaring class) are intentionally out of
+// scope, matching the JS extractor's obj.prop boundary.
+func (e *RegexExtractor) extractGDScriptPropertyReferences(filePath string, content string, lines []string, functionBoundaries []functionBoundary, ignored []bool) []Reference {
+	writeMatches := gdPropertyWriteRe.FindAllStringSubmatchIndex(content, -1)
+	writeStarts := make(map[int]bool, len(writeMatches))
+	refs := make([]Reference, 0, len(writeMatches))
+
+	for _, m := range writeMatches {
+		if len(m) < 4 {
+			continue
+		}
+		start := m[0]
+		writeStarts[start] = true
+		if ignored != nil && ignored[start] {
+			continue
+		}
+		// The write regex cannot express "not ==": `a.b == c` matches up to
+		// the first '='. Drop comparisons by checking the next character.
+		if m[1] < len(content) && content[m[1]] == '=' {
+			continue
+		}
+		name := content[m[2]:m[3]]
+		if !keepGDPropertyReference(name, content[m[0]:m[1]]) {
+			continue
+		}
+		refs = append(refs, buildDataReference(filePath, content, lines, name, start, RefKindWrite, functionBoundaries))
+	}
+
+	readMatches := gdPropertyReadRe.FindAllStringSubmatchIndex(content, -1)
+	for _, m := range readMatches {
+		if len(m) < 4 {
+			continue
+		}
+		start := m[0]
+		if writeStarts[start] {
+			continue
+		}
+		if ignored != nil && ignored[start] {
+			continue
+		}
+		name := content[m[2]:m[3]]
+		if !keepGDPropertyReference(name, content[m[0]:m[1]]) {
+			continue
+		}
+		// obj.method(...) is a call reference (tracked by MethodCall), not a
+		// property read.
+		if strings.HasPrefix(strings.TrimLeft(content[m[1]:], " \t"), "(") {
+			continue
+		}
+		refs = append(refs, buildDataReference(filePath, content, lines, name, start, RefKindRead, functionBoundaries))
+	}
+
+	return dedupeReferences(refs)
+}
+
+func keepGDPropertyReference(name string, expr string) bool {
+	if name == "" || strings.HasPrefix(name, "_") {
+		return false
+	}
+	return !gdBuiltinRoots[gdRootIdentifier(expr)]
+}
+
+func gdRootIdentifier(expr string) string {
+	expr = strings.TrimSpace(expr)
+	for i, r := range expr {
+		if r == '.' || r == ' ' || r == '\t' || r == '\n' {
+			if i == 0 {
+				return ""
+			}
+			return expr[:i]
+		}
+	}
+	return expr
 }
 
 var (
@@ -491,9 +605,38 @@ func isDeclarationReferenceMatch(content string, patterns *LanguagePatterns, pos
 	switch patterns.Language {
 	case "lua":
 		return isLuaDeclarationReferenceMatch(content, pos)
+	case "gdscript":
+		return isGDScriptDeclarationReferenceMatch(content, pos)
 	default:
 		return false
 	}
+}
+
+// isGDScriptDeclarationReferenceMatch filters call-like matches on `func`
+// declaration lines. Without it every `func name(` declaration becomes a
+// phantom call reference attributed to whatever function boundary contains
+// the declaration line (usually the preceding function), corrupting caller
+// attribution for common names like _ready.
+func isGDScriptDeclarationReferenceMatch(content string, pos int) bool {
+	lineStart := 0
+	if idx := strings.LastIndexByte(content[:pos], '\n'); idx >= 0 {
+		lineStart = idx + 1
+	}
+	lineEnd := len(content)
+	if idx := strings.IndexByte(content[pos:], '\n'); idx >= 0 {
+		lineEnd = pos + idx
+	}
+
+	line := content[lineStart:lineEnd]
+	signatureEnd := strings.IndexByte(line, ')')
+	if signatureEnd < 0 || pos >= lineStart+signatureEnd+1 {
+		return false
+	}
+
+	// The match sits inside the parameter-list region of a line whose prefix
+	// ends in `func` (plain, static, or preceded by @annotations).
+	prefix := strings.TrimSpace(content[lineStart:pos])
+	return prefix == "func" || strings.HasSuffix(prefix, " func")
 }
 
 // isLuaDeclarationReferenceMatch filters out call-like matches inside Lua function declarations.
@@ -676,6 +819,16 @@ func buildIgnoredMask(content string, lang string) []bool {
 			mask[i] = true
 			mask[i+1] = true
 			i++
+			state = stateLineComment
+			continue
+		}
+		// Python and GDScript use # line comments. Without this, an
+		// apostrophe inside a comment ("EffectManager's resolver", "don't")
+		// opens a phantom single-quote string that masks arbitrary amounts of
+		// real code — every call reference inside the span silently
+		// disappears from the index.
+		if (lang == "python" || lang == "gdscript") && ch == '#' {
+			mask[i] = true
 			state = stateLineComment
 			continue
 		}
@@ -886,8 +1039,8 @@ func findFunctionEnd(content string, start int, lang string) int {
 				}
 			}
 		}
-	case "python":
-		// Python uses indentation - find next line with same or less indentation
+	case "python", "gdscript":
+		// Python and GDScript use indentation - find next line with same or less indentation
 		startLine := countLines(content[:start])
 		lines := strings.Split(content, "\n")
 		if startLine >= len(lines) {
@@ -987,7 +1140,7 @@ func isExported(name string, lang string) bool {
 	switch lang {
 	case "go":
 		return unicode.IsUpper(rune(name[0]))
-	case "python":
+	case "python", "gdscript":
 		return !strings.HasPrefix(name, "_")
 	default:
 		return true

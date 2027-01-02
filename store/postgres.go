@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +21,34 @@ type PostgresStore struct {
 const lookupByContentHashSQL = `SELECT vector FROM chunks WHERE project_id = $1 AND content_hash = $2 AND embedding_cache_namespace = $3 AND vector IS NOT NULL LIMIT 1`
 
 func NewPostgresStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
+	s, err := newPostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		s.pool.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewPostgresReadStore opens a PostgresStore for query paths without running
+// ensureSchema: DDL belongs to writers (watch) so a reader never takes ACCESS
+// EXCLUSIVE locks on hot tables. Ping keeps the eager connectivity failure that
+// callers previously got from ensureSchema.
+func NewPostgresReadStore(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
+	s, err := newPostgresStorePool(ctx, dsn, projectID, vectorDimensions, embeddingCacheNamespace...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.pool.Ping(ctx); err != nil {
+		s.pool.Close()
+		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
+	}
+	return s, nil
+}
+
+func newPostgresStorePool(ctx context.Context, dsn string, projectID string, vectorDimensions int, embeddingCacheNamespace ...string) (*PostgresStore, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
@@ -28,20 +57,12 @@ func NewPostgresStore(ctx context.Context, dsn string, projectID string, vectorD
 	if len(embeddingCacheNamespace) > 0 {
 		cacheNamespace = embeddingCacheNamespace[0]
 	}
-
-	store := &PostgresStore{
+	return &PostgresStore{
 		pool:                    pool,
 		projectID:               projectID,
 		dimensions:              vectorDimensions,
 		embeddingCacheNamespace: cacheNamespace,
-	}
-
-	if err := store.ensureSchema(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-
-	return store, nil
+	}, nil
 }
 
 func (s *PostgresStore) ensureSchema(ctx context.Context) error {
@@ -196,6 +217,72 @@ func (s *PostgresStore) Search(ctx context.Context, queryVector []float32, limit
 		})
 	}
 
+	return results, rows.Err()
+}
+
+// SubstringSearch implements the optional SubstringSearcher interface: a
+// case-insensitive position() substring scan for query terms shorter than the
+// FTS5 trigram minimum (e.g. 2-char CJK terms). Terms match literally (no LIKE
+// wildcards); results are ranked by how many distinct terms they contain.
+func (s *PostgresStore) SubstringSearch(ctx context.Context, terms []string, projects []string, pathPrefix string, limit int) ([]SearchResult, error) {
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+
+	args := []interface{}{s.projectID}
+	matchConds := make([]string, len(terms))
+	scoreConds := make([]string, len(terms))
+	for i, term := range terms {
+		args = append(args, term)
+		ph := fmt.Sprintf("$%d", len(args))
+		matchConds[i] = fmt.Sprintf("position(lower(%s) in lower(content)) > 0", ph)
+		scoreConds[i] = fmt.Sprintf("(CASE WHEN position(lower(%s) in lower(content)) > 0 THEN 1 ELSE 0 END)", ph)
+	}
+
+	query := fmt.Sprintf(
+		`SELECT id, file_path, start_line, end_line, content, updated_at, %s AS score
+		 FROM chunks
+		 WHERE project_id = $1 AND (%s)`,
+		strings.Join(scoreConds, " + "), strings.Join(matchConds, " OR "),
+	)
+
+	if len(projects) > 0 {
+		placeholders := make([]string, len(projects))
+		for i, p := range projects {
+			args = append(args, p)
+			placeholders[i] = fmt.Sprintf("$%d", len(args))
+		}
+		query += fmt.Sprintf(" AND split_part(file_path,'/',2) IN (%s)", strings.Join(placeholders, ","))
+	}
+	if pathPrefix != "" {
+		args = append(args, pathPrefix+"%")
+		query += fmt.Sprintf(" AND file_path LIKE $%d", len(args))
+	}
+
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY score DESC, file_path LIMIT $%d", len(args))
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substring search: %w", err)
+	}
+	defer rows.Close()
+
+	var results []SearchResult
+	for rows.Next() {
+		var chunk Chunk
+		var score float32
+		if err := rows.Scan(
+			&chunk.ID, &chunk.FilePath, &chunk.StartLine, &chunk.EndLine,
+			&chunk.Content, &chunk.UpdatedAt, &score,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan row: %w", err)
+		}
+		results = append(results, SearchResult{Chunk: chunk, Score: score})
+	}
 	return results, rows.Err()
 }
 
@@ -405,6 +492,75 @@ func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash str
 	return vec.Slice(), true, nil
 }
 
+// DeleteProjectData removes every chunks and documents row belonging to a
+// single project id. It is the worktree recycling entry point: the guard
+// refuses empty ids and workspace-scoped ids so a bug can never wipe the
+// shared workspace baseline through this path. Both deletes run in one
+// explicit transaction — a half-recycled project (chunks gone, ready marker
+// still present) would defeat the query gate and leak stale BM25 rows.
+func (s *PostgresStore) DeleteProjectData(ctx context.Context, projectID string) error {
+	if projectID == "" {
+		return fmt.Errorf("refusing to delete project data: project id is empty")
+	}
+	if strings.HasPrefix(projectID, "workspace:") {
+		return fmt.Errorf("refusing to delete project data: %q is a workspace-scoped project id", projectID)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin project data deletion for %q: %w", projectID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
+
+	if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE project_id = $1`, projectID); err != nil {
+		return fmt.Errorf("failed to delete project chunks for %q: %w", projectID, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE project_id = $1`, projectID); err != nil {
+		return fmt.Errorf("failed to delete project documents for %q: %w", projectID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit project data deletion for %q: %w", projectID, err)
+	}
+	return nil
+}
+
+// LookupByContentHashes returns cached embedding vectors for the requested
+// content hashes across the given project ids (the workspace baseline plus a
+// worktree's own scope in the batch-cache use case). project_id = ANY(...)
+// walks the existing (project_id, content_hash, embedding_cache_namespace)
+// index; the DISTINCT ON has no ORDER BY, so each hash keeps an arbitrary
+// hit row, which is safe because rows sharing a hash and namespace carry
+// equivalent vectors.
+func (s *PostgresStore) LookupByContentHashes(ctx context.Context, projectIDs []string, hashes []string) (map[string][]float32, error) {
+	out := make(map[string][]float32)
+	if len(hashes) == 0 || len(projectIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT DISTINCT ON (content_hash) content_hash, vector
+		 FROM chunks
+		 WHERE project_id = ANY($1) AND content_hash = ANY($2) AND embedding_cache_namespace = $3
+		   AND content_hash != '' AND vector IS NOT NULL`,
+		projectIDs, hashes, s.embeddingCacheNamespace,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lookup content hashes: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var hash string
+		var vec pgvector.Vector
+		if err := rows.Scan(&hash, &vec); err != nil {
+			return nil, fmt.Errorf("failed to scan content hash row: %w", err)
+		}
+		out[hash] = vec.Slice()
+	}
+
+	return out, rows.Err()
+}
+
 // buildEnsureVectorSQL returns a SQL block that alters the "chunks.vector" column
 // only if its current dimension differs from the specified one.
 func buildEnsureVectorSQL(dim int) string {
@@ -413,7 +569,12 @@ DO $$
 DECLARE
 	current_length int;
 BEGIN
-	SELECT atttypmod - 4
+	-- pgvector stores the dimension directly in atttypmod (a 768-dim column
+	-- reads back 768, verified live against the shared store); the historical
+	-- "- 4" was wrong and made every store open run a redundant same-shape
+	-- ALTER, and would silently re-dimension an empty column to the config
+	-- dim.
+	SELECT atttypmod
 	INTO current_length
 	FROM pg_attribute
 	WHERE attrelid = 'chunks'::regclass

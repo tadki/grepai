@@ -1,9 +1,11 @@
 package trace
 
 import (
+	"bytes"
 	"context"
 	"encoding/gob"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -85,8 +87,19 @@ func (s *GOBSymbolStore) loadUnlocked() error {
 	}
 	defer file.Close()
 
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, file); err != nil {
+		return fmt.Errorf("failed to read symbol index: %w", err)
+	}
+	return s.decodeIndexBytes(buf.Bytes())
+}
+
+// decodeIndexBytes decodes a gob-encoded symbol index payload into the
+// store's in-memory state. Shared by the file-backed and postgres-backed
+// stores.
+func (s *GOBSymbolStore) decodeIndexBytes(buf []byte) error {
 	var data gobSymbolData
-	if err := gob.NewDecoder(file).Decode(&data); err != nil {
+	if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&data); err != nil {
 		return fmt.Errorf("failed to decode symbol index: %w", err)
 	}
 
@@ -117,6 +130,23 @@ func (s *GOBSymbolStore) loadUnlocked() error {
 	return nil
 }
 
+// encodeIndexBytes serializes the in-memory index to a gob payload. Shared
+// by the file-backed and postgres-backed stores.
+func (s *GOBSymbolStore) encodeIndexBytes() ([]byte, error) {
+	s.index.UpdatedAt = time.Now()
+	data := gobSymbolData{
+		Index:                 *s.index,
+		FileIndex:             s.fileIndex,
+		FileContentHashes:     s.fileContentHashes,
+		FileExtractorVersions: s.fileExtractorVersions,
+	}
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(data); err != nil {
+		return nil, fmt.Errorf("failed to encode symbol index: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // Persist writes the index to storage.
 func (s *GOBSymbolStore) Persist(ctx context.Context) error {
 	s.mu.Lock()
@@ -142,12 +172,9 @@ func (s *GOBSymbolStore) Persist(ctx context.Context) error {
 }
 
 func (s *GOBSymbolStore) persistUnlocked() error {
-	s.index.UpdatedAt = time.Now()
-	data := gobSymbolData{
-		Index:                 *s.index,
-		FileIndex:             s.fileIndex,
-		FileContentHashes:     s.fileContentHashes,
-		FileExtractorVersions: s.fileExtractorVersions,
+	buf, err := s.encodeIndexBytes()
+	if err != nil {
+		return err
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(s.indexPath), filepath.Base(s.indexPath)+".tmp-*")
@@ -163,9 +190,9 @@ func (s *GOBSymbolStore) persistUnlocked() error {
 		}
 	}()
 
-	if err := gob.NewEncoder(tmpFile).Encode(data); err != nil {
+	if _, err := tmpFile.Write(buf); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("failed to encode symbol index: %w", err)
+		return fmt.Errorf("failed to write symbol index temp file: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
@@ -208,8 +235,15 @@ func (s *GOBSymbolStore) SaveFileWithContentHash(ctx context.Context, filePath s
 		s.index.References[ref.SymbolName] = append(s.index.References[ref.SymbolName], ref)
 	}
 
-	// Build call graph edges
+	// Build call graph edges from call references only. Property reads and
+	// writes are data dependencies, not invocations — mixing them in made
+	// callees lists and call graphs carry assignment edges (they also never
+	// resolve to symbol nodes downstream, e.g. RPG invocation wiring skips
+	// them anyway).
 	for _, ref := range refs {
+		if !isCallReference(ref) {
+			continue
+		}
 		if ref.CallerName != "" && ref.CallerName != "<top-level>" {
 			s.index.CallGraph = append(s.index.CallGraph, CallEdge{
 				Caller:   ref.CallerName,
@@ -324,7 +358,10 @@ func (s *GOBSymbolStore) LookupCallers(ctx context.Context, symbolName string) (
 	return filterByReferenceKinds(refs, RefKindCall, ""), nil
 }
 
-// LookupCallees finds all symbols called by a function.
+// LookupCallees finds all symbols called by a function. When file is
+// non-empty, edges are scoped to that file: same-name functions in other
+// files (a _ready in every script, mocks shadowing real functions) are
+// distinct symbols and must not merge into one callees list.
 func (s *GOBSymbolStore) LookupCallees(ctx context.Context, symbolName string, file string) ([]Reference, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -334,6 +371,9 @@ func (s *GOBSymbolStore) LookupCallees(ctx context.Context, symbolName string, f
 
 	for _, edge := range s.index.CallGraph {
 		if edge.Caller == symbolName {
+			if file != "" && edge.File != file {
+				continue
+			}
 			key := fmt.Sprintf("%s:%d", edge.File, edge.Line)
 			if seen[key] {
 				continue
@@ -432,7 +472,11 @@ func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, de
 		Depth: depth,
 	}
 
-	// BFS to build graph up to depth
+	// BFS to build graph up to depth. A node/edge budget bounds the output:
+	// hub symbols (a _ready in every script) at depth 2 otherwise produce
+	// graphs with thousands of nodes that blow callers' token limits.
+	const maxGraphNodes = 300
+	const maxGraphEdges = 1000
 	visited := make(map[string]bool)
 	type queueItem struct {
 		name  string
@@ -478,6 +522,10 @@ func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, de
 		if symbols, ok := s.index.Symbols[current.name]; ok && len(symbols) > 0 {
 			graph.Nodes[current.name] = symbols[0]
 		}
+		if len(graph.Nodes) >= maxGraphNodes {
+			graph.Truncated = true
+			break
+		}
 
 		// Find edges (both callers and callees)
 		for _, edge := range s.index.CallGraph {
@@ -487,6 +535,10 @@ func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, de
 				}
 				edgeKey := fmt.Sprintf("%s->%s", edge.Caller, edge.Callee)
 				if !edgeSeen[edgeKey] {
+					if len(graph.Edges) >= maxGraphEdges {
+						graph.Truncated = true
+						break
+					}
 					graph.Edges = append(graph.Edges, edge)
 					edgeSeen[edgeKey] = true
 				}
@@ -500,6 +552,10 @@ func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, de
 				}
 				edgeKey := fmt.Sprintf("%s->%s", edge.Caller, edge.Callee)
 				if !edgeSeen[edgeKey] {
+					if len(graph.Edges) >= maxGraphEdges {
+						graph.Truncated = true
+						break
+					}
 					graph.Edges = append(graph.Edges, edge)
 					edgeSeen[edgeKey] = true
 				}

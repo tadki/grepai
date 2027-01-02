@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"sort"
 	"testing"
 )
 
@@ -34,6 +35,7 @@ func TestRegexExtractor_SupportedLanguages(t *testing.T) {
 		".fs":   true,
 		".fsx":  true,
 		".fsi":  true,
+		".gd":   true,
 	}
 
 	for _, lang := range langs {
@@ -1467,5 +1469,305 @@ func TestRegexExtractor_ExtractReferences_FiltersBuiltinAndVueInternalNoise(t *t
 	}
 	if hasMax || hasLog || hasKeys || hasRefs {
 		t.Fatalf("expected builtins/vue internals filtered, got max=%v log=%v keys=%v $refs=%v", hasMax, hasLog, hasKeys, hasRefs)
+	}
+}
+
+func TestRegexExtractor_ExtractSymbols_GDScript(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	content := `class_name PlayerStats extends Node
+
+signal stats_changed
+
+var total_likes := 0
+
+func _ready():
+	activate_node()
+
+static func create_default() -> PlayerStats:
+	return PlayerStats.new()
+
+@rpc("any_peer", "call_local")
+func take_hit(dmg: int) -> void:
+	total_likes -= dmg
+
+@export static func make_from_config(cfg: Dictionary) -> PlayerStats:
+	return PlayerStats.new()
+
+func get_total_likes(
+		include_bonus: bool,
+		bonus: int
+) -> int:
+	return total_likes
+
+class InnerHelper extends RefCounted:
+	@warning_ignore("unused_parameter")
+	func assist(value):
+		return value + 1
+`
+
+	symbols, err := extractor.ExtractSymbols(ctx, "test.gd", content)
+	if err != nil {
+		t.Fatalf("ExtractSymbols failed: %v", err)
+	}
+
+	seen := make(map[string]map[string]bool) // name -> {"function"/"method"/"class"/"exported"} -> value
+	for _, sym := range symbols {
+		kinds, ok := seen[sym.Name]
+		if !ok {
+			kinds = make(map[string]bool)
+			seen[sym.Name] = kinds
+		}
+		switch sym.Kind {
+		case KindFunction:
+			kinds["function"] = true
+		case KindMethod:
+			kinds["method"] = true
+		case KindClass:
+			kinds["class"] = true
+		}
+		if sym.Exported {
+			kinds["exported"] = true
+		}
+	}
+
+	assertSeen := func(name, kind string, wantExported bool) {
+		t.Helper()
+		entry, ok := seen[name]
+		if !ok || !entry[kind] {
+			t.Errorf("missing %s symbol: %s (seen: %v)", kind, name, seenKeys(seen))
+			return
+		}
+		if entry["exported"] != wantExported {
+			t.Errorf("%s exported = %v, want %v", name, entry["exported"], wantExported)
+		}
+	}
+
+	assertSeen("_ready", "function", false)
+	assertSeen("create_default", "function", true)
+	assertSeen("take_hit", "function", true)         // own-line annotation
+	assertSeen("make_from_config", "function", true) // same-line annotation + static
+	assertSeen("get_total_likes", "function", true)  // multiline parameter list
+	assertSeen("assist", "method", true)             // inner class, annotated
+	assertSeen("PlayerStats", "class", true)         // class_name with extends
+	assertSeen("InnerHelper", "class", true)
+}
+
+func seenKeys(m map[string]map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func TestRegexExtractor_ExtractReferences_GDScript(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	content := `func _ready():
+	activate_node()
+	update_hud()
+
+func refresh():
+	activate_node()
+`
+
+	_, refs, err := extractor.ExtractAll(ctx, "test.gd", content)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+
+	counts := make(map[string]int)
+	callers := make(map[string]bool)
+	for _, ref := range refs {
+		counts[ref.SymbolName]++
+		if ref.SymbolName == "update_hud" {
+			callers[ref.CallerName] = true
+		}
+	}
+	if counts["activate_node"] != 2 {
+		t.Errorf("expected 2 activate_node references, got %d", counts["activate_node"])
+	}
+	if !callers["_ready"] {
+		t.Errorf("expected update_hud called from _ready, got callers %v", callers)
+	}
+}
+
+func TestRegexExtractor_ExtractReferences_GDScript_Properties(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	content := `extends Node
+
+func refresh_hud(node):
+	print(node.node_id)
+	hud.label.text = node.tooltip_text
+	game_state.total_likes = game_state.total_likes + 1
+	counter.views += 1
+	if game_state.is_activated == true:
+		Engine.max_fps = 60
+	node.get_parent().queue_free()
+`
+
+	_, refs, err := extractor.ExtractAll(ctx, "test.gd", content)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+
+	reads := make(map[string]int)
+	writes := make(map[string]int)
+	for _, ref := range refs {
+		switch ref.Kind {
+		case RefKindRead:
+			reads[ref.SymbolName]++
+		case RefKindWrite:
+			writes[ref.SymbolName]++
+		}
+	}
+
+	// obj.property reads
+	if reads["node_id"] < 1 {
+		t.Errorf("expected node_id read, got reads %v", reads)
+	}
+	if reads["tooltip_text"] < 1 {
+		t.Errorf("expected tooltip_text read, got reads %v", reads)
+	}
+	if reads["is_activated"] >= 1 {
+		t.Errorf("expected == comparison not to count as read/write, got reads %v writes %v", reads, writes)
+	}
+	// writes: plain assignment, chained write target, compound assignment
+	if writes["text"] < 1 {
+		t.Errorf("expected hud.label.text write, got writes %v", writes)
+	}
+	if writes["total_likes"] < 1 {
+		t.Errorf("expected total_likes write, got writes %v", writes)
+	}
+	if writes["views"] < 1 {
+		t.Errorf("expected compound += write for views, got writes %v", writes)
+	}
+	// engine builtins filtered
+	if writes["max_fps"] >= 1 || reads["max_fps"] >= 1 {
+		t.Errorf("expected Engine.max_fps filtered as builtin root, got writes %v reads %v", writes, reads)
+	}
+	// method calls are not property reads
+	if reads["get_parent"] >= 1 || reads["queue_free"] >= 1 {
+		t.Errorf("expected method calls excluded from property reads, got reads %v", reads)
+	}
+}
+
+func TestRegexExtractor_CommentApostropheDoesNotSwallowCode(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	// An apostrophe inside a # comment must not open a phantom string state.
+	gdContent := `## Registers into EffectManager's shared resolver.
+func configure():
+	register_subsystem("core")
+	var data := _node_data.get("home")
+	return data.cost
+
+func activate():
+	apply_effects()
+`
+	_, gdRefs, err := extractor.ExtractAll(ctx, "autoload/sane.gd", gdContent)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+	gdCalls := make(map[string]bool)
+	for _, ref := range gdRefs {
+		if ref.CallerName == "configure" && ref.Kind == RefKindCall {
+			gdCalls[ref.SymbolName] = true
+		}
+	}
+	for _, name := range []string{"register_subsystem", "get"} {
+		if !gdCalls[name] {
+			t.Errorf("gdscript: missing call %s inside configure after apostrophe comment (calls: %v)", name, gdCalls)
+		}
+	}
+	activateCalls := false
+	for _, ref := range gdRefs {
+		if ref.CallerName == "activate" && ref.Kind == RefKindCall && ref.SymbolName == "apply_effects" {
+			activateCalls = true
+		}
+	}
+	_ = activateCalls
+	if !activateCalls {
+		t.Error("gdscript: missing apply_effects call inside activate")
+	}
+
+	pyContent := `# don't warn on missing resolvers
+def configure():
+    register_subsystem("core")
+    return 1
+`
+	_, pyRefs, err := extractor.ExtractAll(ctx, "svc.py", pyContent)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+	found := false
+	for _, ref := range pyRefs {
+		if ref.CallerName == "configure" && ref.SymbolName == "register_subsystem" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("python: missing register_subsystem call after apostrophe comment")
+	}
+}
+
+func TestRegexExtractor_GDScriptDeclarationIsNotACallRef(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	content := `extends Node
+
+func _exit_tree():
+	cleanup()
+
+func _ready():
+	setup()
+`
+	_, refs, err := extractor.ExtractAll(ctx, "save_manager.gd", content)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+	for _, ref := range refs {
+		if ref.SymbolName == "_ready" || ref.SymbolName == "_exit_tree" {
+			t.Errorf("declaration line produced a call ref: %s caller=%s line=%d", ref.SymbolName, ref.CallerName, ref.Line)
+		}
+		if ref.SymbolName == "setup" && ref.CallerName != "_ready" {
+			t.Errorf("setup caller = %q, want _ready", ref.CallerName)
+		}
+		if ref.SymbolName == "cleanup" && ref.CallerName != "_exit_tree" {
+			t.Errorf("cleanup caller = %q, want _exit_tree", ref.CallerName)
+		}
+	}
+}
+
+func TestRegexExtractor_GDScriptCommentPropertyNotIndexed(t *testing.T) {
+	extractor := NewRegexExtractor()
+	ctx := context.Background()
+
+	content := `extends Node
+
+## EconomyManager.like_total. See docs.
+func refresh():
+	hud.label.text = game_state.like_total
+`
+	_, refs, err := extractor.ExtractAll(ctx, "hud.gd", content)
+	if err != nil {
+		t.Fatalf("ExtractAll failed: %v", err)
+	}
+	reads := 0
+	for _, ref := range refs {
+		if ref.SymbolName == "like_total" && ref.Kind == RefKindRead {
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("like_total reads = %d, want 1 (comment must not count)", reads)
 	}
 }

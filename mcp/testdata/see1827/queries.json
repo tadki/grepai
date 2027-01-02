@@ -1,0 +1,242 @@
+[
+  {
+    "id": "q00",
+    "kind": "mixed_short_cjk",
+    "query": "parallel-same-task 技能引用 revy-testing 路由 sub-agent 同题并行"
+  },
+  {
+    "id": "q01",
+    "kind": "mixed_short_cjk",
+    "query": "路由 分发 sub-agent handler 消息总线"
+  },
+  {
+    "id": "q02",
+    "kind": "mixed_short_cjk",
+    "query": "技能 冷却 time control 状态机 切换"
+  },
+  {
+    "id": "q03",
+    "kind": "mixed_short_cjk",
+    "query": "背包 格子 inventory container 物品 叠加"
+  },
+  {
+    "id": "q04",
+    "kind": "mixed_short_cjk",
+    "query": "装备 词条 affix effect modifier 结算"
+  },
+  {
+    "id": "q05",
+    "kind": "mixed_short_cjk",
+    "query": "回调 signal EventBus 信号 连接 断开"
+  },
+  {
+    "id": "q06",
+    "kind": "mixed_short_cjk",
+    "query": "存档 save load 序列化 dictionary 版本 迁移"
+  },
+  {
+    "id": "q07",
+    "kind": "mixed_short_cjk",
+    "query": "锁 竞争 mutex lock 超时 context cancel"
+  },
+  {
+    "id": "q08",
+    "kind": "mixed_short_cjk",
+    "query": "缓存 命中率 cache namespace content hash 向量"
+  },
+  {
+    "id": "q09",
+    "kind": "mixed_short_cjk",
+    "query": "词法 bm25 trigram 短词 兜底 substring"
+  },
+  {
+    "id": "q10",
+    "kind": "mixed_short_cjk",
+    "query": "测试 断言 覆盖率 mutation 变异 kill"
+  },
+  {
+    "id": "q11",
+    "kind": "mixed_short_cjk",
+    "query": "队列 并发 worker pool 任务 派发"
+  },
+  {
+    "id": "q12",
+    "kind": "mixed_short_cjk",
+    "query": "分支 合并 conflict rebase 共享 shared branch"
+  },
+  {
+    "id": "q13",
+    "kind": "mixed_short_cjk",
+    "query": "超时 重试 retry backoff 退避 抖动"
+  },
+  {
+    "id": "q14",
+    "kind": "mixed_short_cjk",
+    "query": "配置 读取 yaml workspace 默认 合并"
+  },
+  {
+    "id": "q15",
+    "kind": "mixed_short_cjk",
+    "query": "窗口 弹窗 dialog modal 面板 切换"
+  },
+  {
+    "id": "q16",
+    "kind": "long_ascii",
+    "query": "hybrid search reciprocal rank fusion combine vector and bm25 results"
+  },
+  {
+    "id": "q17",
+    "kind": "long_ascii",
+    "query": "postgres pgx connection pool acquire release transaction rollback"
+  },
+  {
+    "id": "q18",
+    "kind": "long_ascii",
+    "query": "sqlite write ahead log checkpoint busy timeout reader writer concurrency"
+  },
+  {
+    "id": "q19",
+    "kind": "long_ascii",
+    "query": "embedding vector cosine distance nearest neighbor exact scan without index"
+  },
+  {
+    "id": "q20",
+    "kind": "long_ascii",
+    "query": "filesystem watcher incremental scan hash reconcile changed files"
+  },
+  {
+    "id": "q21",
+    "kind": "long_ascii",
+    "query": "mcp stdio json rpc initialize tools call server request handler"
+  },
+  {
+    "id": "q22",
+    "kind": "long_ascii",
+    "query": "chunk content hash embedding cache deduplicate identical chunks"
+  },
+  {
+    "id": "q23",
+    "kind": "long_ascii",
+    "query": "workspace configuration project path normalization validation error"
+  },
+  {
+    "id": "q24",
+    "kind": "long_ascii",
+    "query": "gdscript parser syntax tree extraction symbol reference resolution"
+  },
+  {
+    "id": "q25",
+    "kind": "long_ascii",
+    "query": "batch insert postgres save chunks on conflict update primary key"
+  },
+  {
+    "id": "q26",
+    "kind": "long_ascii",
+    "query": "process lifecycle adoption recycle idle timeout tracking registry"
+  },
+  {
+    "id": "q27",
+    "kind": "long_ascii",
+    "query": "cli command flag parsing cobra root command execution flow"
+  },
+  {
+    "id": "q28",
+    "kind": "long_ascii",
+    "query": "token savings statistics recorder history persistence json file"
+  },
+  {
+    "id": "q29",
+    "kind": "long_ascii",
+    "query": "worktree private index baseline workspace scope isolation"
+  },
+  {
+    "id": "q30",
+    "kind": "long_ascii",
+    "query": "race condition goroutine channel cancellation context deadline exceeded"
+  },
+  {
+    "id": "q31",
+    "kind": "long_ascii",
+    "query": "http client retry status code timeout connection refused ollama embedder"
+  },
+  {
+    "id": "q32",
+    "kind": "long_cjk",
+    "query": "混合检索 向量 与 全文 检索 融合 排序 机制"
+  },
+  {
+    "id": "q33",
+    "kind": "long_cjk",
+    "query": "数据库 连接 池 空闲 超时 健康 检查 配置"
+  },
+  {
+    "id": "q34",
+    "kind": "long_cjk",
+    "query": "文件 监听 增量 索引 内容 哈希 变更 检测"
+  },
+  {
+    "id": "q35",
+    "kind": "long_cjk",
+    "query": "子 代理 并行 执行 任务 分发 与 结果 汇总"
+  },
+  {
+    "id": "q36",
+    "kind": "long_cjk",
+    "query": "代码 评审 变异 测试 覆盖率 门禁 规则"
+  },
+  {
+    "id": "q37",
+    "kind": "long_cjk",
+    "query": "工作树 私有 索引 回收 闲置 清理 策略"
+  },
+  {
+    "id": "q38",
+    "kind": "long_cjk",
+    "query": "查询 路径 前缀 过滤 参数 校验 错误 提示"
+  },
+  {
+    "id": "q39",
+    "kind": "long_cjk",
+    "query": "嵌入 缓存 命名 空间 维度 隔离 复用 逻辑"
+  },
+  {
+    "id": "q40",
+    "kind": "only_short_cjk",
+    "query": "路由 技能"
+  },
+  {
+    "id": "q41",
+    "kind": "only_short_cjk",
+    "query": "背包 装备"
+  },
+  {
+    "id": "q42",
+    "kind": "only_short_cjk",
+    "query": "锁 表 死锁 路由"
+  },
+  {
+    "id": "q43",
+    "kind": "only_short_cjk",
+    "query": "信号 回调 广播"
+  },
+  {
+    "id": "q44",
+    "kind": "only_short_cjk",
+    "query": "缓存 淘汰 刷新"
+  },
+  {
+    "id": "q45",
+    "kind": "only_short_cjk",
+    "query": "存档 读档 迁移"
+  },
+  {
+    "id": "q46",
+    "kind": "long_ascii",
+    "query": "fts5 trigram tokenizer substring match chinese characters without segmenter"
+  },
+  {
+    "id": "q47",
+    "kind": "mixed_short_cjk",
+    "query": "索引 膨胀 vacuum bloat 死元组 清理"
+  }
+]

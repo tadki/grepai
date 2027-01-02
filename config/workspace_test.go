@@ -25,7 +25,13 @@ func setTestHomeDir(t *testing.T, dir string) func() {
 
 	original := os.Getenv("HOME")
 	os.Setenv("HOME", dir)
-	return func() { os.Setenv("HOME", original) }
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both so the
+	// global workspace.yaml is always the test's own.
+	os.Setenv("USERPROFILE", dir)
+	return func() {
+		os.Setenv("HOME", original)
+		os.Setenv("USERPROFILE", original)
+	}
 }
 
 func TestWorkspaceConfigOperations(t *testing.T) {

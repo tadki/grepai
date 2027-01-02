@@ -34,6 +34,9 @@ type Server struct {
 	projectRoot   string
 	workspaceName string // non-empty when started via --workspace or auto-detect
 	recorder      *stats.Recorder
+	// wtFtsSyncer overrides the process-wide worktree lexical syncer
+	// singleton (test injection; production leaves it nil).
+	wtFtsSyncer *worktreeFTSSyncer
 }
 
 // SearchResult is a lightweight struct for MCP output.
@@ -163,11 +166,25 @@ func NewServerWithWorkspace(projectRoot, workspaceName string) (*Server, error) 
 	return s, nil
 }
 
+// readOnlyHint marks a tool as a read-only query: it never mutates user state.
+// mcp-go defaults every tool to the pessimistic hints (readOnly=false,
+// destructive=true), which mislabels these query tools as destructive in MCP
+// clients even though they only read the index.
+func readOnlyHint() mcp.ToolOption {
+	return mcp.WithToolAnnotation(mcp.ToolAnnotation{
+		ReadOnlyHint:    mcp.ToBoolPtr(true),
+		DestructiveHint: mcp.ToBoolPtr(false),
+		IdempotentHint:  mcp.ToBoolPtr(true),
+		OpenWorldHint:   mcp.ToBoolPtr(true),
+	})
+}
+
 // registerTools registers all grepai tools with the MCP server.
 func (s *Server) registerTools() {
 	// grepai_search tool
 	searchTool := mcp.NewTool("grepai_search",
-		mcp.WithDescription("Semantic code search. Search your codebase using natural language queries. Returns the most relevant code chunks with file paths, line numbers, and similarity scores.\n\nExamples:\n- workspace-only mode: workspace='acme', path='src/'\n- workspace + projects mode: workspace='acme', projects='backend,shared', path='api/'"),
+		readOnlyHint(),
+		mcp.WithDescription("Semantic code search. Search your codebase using natural language queries. Returns the most relevant code chunks with file paths, line numbers, and similarity scores.\n\nWorkspace search is cross-project: without projects it spans every project of the workspace and result paths carry a <workspace>/<project>/ prefix; with projects=<name> results are scoped to those projects. In workspace modes, returned file_path values carry the '<workspace>/<project>/' prefix (while path filters remain relative to each project root). Omitted workspace resolves to the server default workspace (from mcp-serve --workspace).\n\nWorktree search: pass worktree='<absolute path>' to search only that worktree's private index (including indexed worktree changes); returned file_path values are absolute paths inside that worktree. Omitting worktree searches the workspace baseline.\n\nExamples:\n- workspace-only mode: workspace='acme', path='src/'\n- workspace + projects mode: workspace='acme', projects='backend,shared', path='api/'\n- worktree mode: worktree='/abs/path/to/worktree', path='src/'"),
 		mcp.WithString("query",
 			mcp.Required(),
 			mcp.Description("Natural language search query (e.g., 'user authentication flow', 'error handling middleware')"),
@@ -182,19 +199,23 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("path",
-			mcp.Description("Path prefix to filter results. When projects is set, path is relative to each selected project root (not workspace root). Examples: workspace-only path='src/' and workspace+projects path='MM32/src' or 'api/'."),
+			mcp.Description("Path prefix to filter results, always relative to a project root — never a project name prefix (use 'src/', not 'myproject/src'). When projects is set, path is relative to each selected project root (not workspace root). When worktree is set, path is relative to that worktree root."),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project search (optional)"),
+			mcp.Description("Workspace name for cross-project search. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("projects",
 			mcp.Description("Comma-separated list of project names to search within workspace (requires workspace)"),
+		),
+		mcp.WithString("worktree",
+			mcp.Description("Optional absolute path to a worktree directory (the worktree root or any path inside it). When set, searches only that worktree's private index and returns absolute file_path values; path is relative to the worktree root. Do not combine with workspace or projects. When omitted, behaves as a normal workspace search."),
 		),
 	)
 	s.mcpServer.AddTool(searchTool, s.handleSearch)
 
 	// grepai_trace_callers tool
 	traceCallersTool := mcp.NewTool("grepai_trace_callers",
+		readOnlyHint(),
 		mcp.WithDescription("Find all functions that call the specified symbol. Useful for understanding code dependencies before modifying a function."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -207,16 +228,17 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project trace (optional)"),
+			mcp.Description("Workspace name for cross-project trace. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(traceCallersTool, s.handleTraceCallers)
 
 	// grepai_trace_callees tool
 	traceCalleesTool := mcp.NewTool("grepai_trace_callees",
+		readOnlyHint(),
 		mcp.WithDescription("Find all functions called by the specified symbol. Useful for understanding what a function depends on."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -229,16 +251,17 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project trace (optional)"),
+			mcp.Description("Workspace name for cross-project trace. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(traceCalleesTool, s.handleTraceCallees)
 
 	// grepai_trace_graph tool
 	traceGraphTool := mcp.NewTool("grepai_trace_graph",
+		readOnlyHint(),
 		mcp.WithDescription("Build a complete call graph around a symbol showing both callers and callees up to a specified depth."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -247,19 +270,23 @@ func (s *Server) registerTools() {
 		mcp.WithNumber("depth",
 			mcp.Description("Maximum depth for graph traversal (default: 2)"),
 		),
+		mcp.WithNumber("limit",
+			mcp.Description("Maximum nodes returned (default: 50, hard cap 300; edges are capped at twice the node limit). Hub symbols at depth >= 2 otherwise produce graphs far past tool token limits; a truncated result carries truncated=true."),
+		),
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project trace (optional)"),
+			mcp.Description("Workspace name for cross-project trace. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(traceGraphTool, s.handleTraceGraph)
 
 	refsReadersTool := mcp.NewTool("grepai_refs_readers",
+		readOnlyHint(),
 		mcp.WithDescription("Find readers of a property/state symbol (non-call data usage such as store.uid reads)."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -272,15 +299,16 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project refs (optional)"),
+			mcp.Description("Workspace name for cross-project refs. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(refsReadersTool, s.handleRefsReaders)
 
 	refsWritersTool := mcp.NewTool("grepai_refs_writers",
+		readOnlyHint(),
 		mcp.WithDescription("Find writers of a property/state symbol (non-call data usage such as this.uid = ...)."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -293,15 +321,16 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project refs (optional)"),
+			mcp.Description("Workspace name for cross-project refs. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(refsWritersTool, s.handleRefsWriters)
 
 	refsGraphTool := mcp.NewTool("grepai_refs_graph",
+		readOnlyHint(),
 		mcp.WithDescription("Build a property/state usage graph for a symbol by combining readers and writers."),
 		mcp.WithString("symbol",
 			mcp.Required(),
@@ -314,29 +343,31 @@ func (s *Server) registerTools() {
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name for cross-project refs (optional)"),
+			mcp.Description("Workspace name for cross-project refs. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
 		),
 		mcp.WithString("project",
-			mcp.Description("Project name within workspace (requires workspace)"),
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
 		),
 	)
 	s.mcpServer.AddTool(refsGraphTool, s.handleRefsGraph)
 
 	// grepai_index_status tool
 	indexStatusTool := mcp.NewTool("grepai_index_status",
+		readOnlyHint(),
 		mcp.WithDescription("Check the health and status of the grepai index. Returns statistics about indexed files, chunks, and configuration."),
 		mcp.WithBoolean("verbose", mcp.Description("Include additional debug details when available (optional).")),
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
 		mcp.WithString("workspace",
-			mcp.Description("Workspace name to check status for (optional)"),
+			mcp.Description("Workspace name to check status for. When omitted, the server default workspace applies (from mcp-serve --workspace); call grepai_list_workspaces first to discover valid names"),
 		),
 	)
 	s.mcpServer.AddTool(indexStatusTool, s.handleIndexStatus)
 
 	// grepai_list_workspaces tool
 	listWorkspacesTool := mcp.NewTool("grepai_list_workspaces",
+		readOnlyHint(),
 		mcp.WithDescription("List all available workspace names. Use this to discover valid values for tools that accept the workspace parameter."),
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
@@ -346,9 +377,10 @@ func (s *Server) registerTools() {
 
 	// grepai_list_projects tool
 	listProjectsTool := mcp.NewTool("grepai_list_projects",
+		readOnlyHint(),
 		mcp.WithDescription("List all projects within a workspace. Use this to discover project names and file paths relative to their project roots, which informs how to use the --path parameter in grepai_search."),
 		mcp.WithString("workspace",
-			mcp.Description("Name of the workspace to list projects for (optional when mcp-serve was started with --workspace)"),
+			mcp.Description("Name of the workspace to list projects for. When omitted, the server default workspace applies (from mcp-serve --workspace); call grepai_list_workspaces first to discover valid names"),
 		),
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
@@ -358,6 +390,7 @@ func (s *Server) registerTools() {
 
 	// grepai_rpg_search tool
 	rpgSearchTool := mcp.NewTool("grepai_rpg_search",
+		readOnlyHint(),
 		mcp.WithDescription("Search RPG nodes using Jaccard-based semantic matching with scope and kind filtering."),
 		mcp.WithString("query",
 			mcp.Required(),
@@ -375,11 +408,18 @@ func (s *Server) registerTools() {
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
+		mcp.WithString("workspace",
+			mcp.Description("Workspace name for cross-project RPG query. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
+		),
+		mcp.WithString("project",
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
+		),
 	)
 	s.mcpServer.AddTool(rpgSearchTool, s.handleRPGSearch)
 
 	// grepai_rpg_fetch tool
 	rpgFetchTool := mcp.NewTool("grepai_rpg_fetch",
+		readOnlyHint(),
 		mcp.WithDescription("Fetch detailed information about a specific RPG node including hierarchy, edges, and context."),
 		mcp.WithString("node_id",
 			mcp.Required(),
@@ -388,11 +428,18 @@ func (s *Server) registerTools() {
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
+		mcp.WithString("workspace",
+			mcp.Description("Workspace name for cross-project RPG query. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
+		),
+		mcp.WithString("project",
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
+		),
 	)
 	s.mcpServer.AddTool(rpgFetchTool, s.handleRPGFetch)
 
 	// grepai_rpg_explore tool
 	rpgExploreTool := mcp.NewTool("grepai_rpg_explore",
+		readOnlyHint(),
 		mcp.WithDescription("Explore the RPG graph using BFS traversal from a starting node with configurable depth and edge type filtering."),
 		mcp.WithString("start_node_id",
 			mcp.Required(),
@@ -413,11 +460,18 @@ func (s *Server) registerTools() {
 		mcp.WithString("format",
 			mcp.Description("Output format: 'json' (default) or 'toon' (token-efficient)"),
 		),
+		mcp.WithString("workspace",
+			mcp.Description("Workspace name for cross-project RPG query. When omitted, the server default workspace applies (from mcp-serve --workspace); if none is set, the workspace parameter must be provided (call grepai_list_workspaces first to discover valid names)"),
+		),
+		mcp.WithString("project",
+			mcp.Description("Project name within workspace (requires workspace). Pass it explicitly: trace/refs without project cover every project in the workspace, and RPG without project picks one implicitly and discloses the choice in the response scope field"),
+		),
 	)
 	s.mcpServer.AddTool(rpgExploreTool, s.handleRPGExplore)
 
 	// grepai_stats tool
 	statsTool := mcp.NewTool("grepai_stats",
+		readOnlyHint(),
 		mcp.WithDescription("Show token savings summary achieved by using grepai instead of grep-based workflows. Returns aggregated metrics from local stats."),
 		mcp.WithBoolean("history",
 			mcp.Description("Include per-day history breakdown (default: false)"),
@@ -455,6 +509,12 @@ func (s *Server) handleSearch(ctx context.Context, request mcp.CallToolRequest) 
 	// Validate format
 	if format != "json" && format != "toon" {
 		return mcp.NewToolResultError("format must be 'json' or 'toon'"), nil
+	}
+
+	// Worktree mode: a non-empty worktree parameter routes the whole request
+	// to the worktree handler before any workspace default applies.
+	if request.GetString("worktree", "") != "" {
+		return s.handleWorktreeSearch(ctx, request)
 	}
 
 	// Workspace mode
@@ -507,7 +567,7 @@ func (s *Server) handleSearch(ctx context.Context, request mcp.CallToolRequest) 
 		symbolName  string
 	}
 	rpgData := make(map[int]rpgInfo)
-	rpgSt, qe, rpgErr := s.tryLoadRPG(ctx)
+	rpgSt, qe, _, rpgErr := s.tryLoadRPG(ctx)
 	if rpgErr != nil {
 		log.Printf("Warning: RPG enrichment unavailable: %v", rpgErr)
 	}
@@ -571,8 +631,21 @@ func (s *Server) handleSearch(ctx context.Context, request mcp.CallToolRequest) 
 	return mcp.NewToolResultText(output), nil
 }
 
+// workspaceDiscoveryHint renders the valid-workspaces clause of
+// "workspace not found" errors so callers can self-correct without an extra
+// tool call round-trip. Names are sorted for deterministic output.
+func workspaceDiscoveryHint(names []string) string {
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	return fmt.Sprintf("Valid workspaces: %s — call grepai_list_workspaces first to discover them", strings.Join(sorted, ", "))
+}
+
 // handleWorkspaceSearch handles workspace-level search via MCP.
 func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit int, compact bool, format, pathPrefix, workspaceName, projectsStr string) (*mcp.CallToolResult, error) {
+	timingStart := time.Now()
+	var legTimings search.Timings
+	defer func() { logSearchTiming("workspace", timingStart, legTimings) }()
+
 	// Load workspace config
 	wsCfg, err := config.LoadWorkspaceConfig()
 	if err != nil {
@@ -584,11 +657,18 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 
 	ws, err := wsCfg.GetWorkspace(workspaceName)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("workspace not found: %v", err)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("workspace not found: %v. %s", err, workspaceDiscoveryHint(wsCfg.ListWorkspaces()))), nil
 	}
 
 	projectNames := parseProjectNames(projectsStr)
 	normalizedPath, resolvedProjects, err := search.NormalizeWorkspacePathPrefix(pathPrefix, ws, projectNames)
+	// A workspace with a single project can always scope the search to it.
+	// This lets the path filter push down into the database query instead of
+	// running as a post-filter after the limit has already truncated results
+	// from the other (nonexistent) projects.
+	if err == nil && len(resolvedProjects) == 0 && len(ws.Projects) == 1 {
+		resolvedProjects = []string{ws.Projects[0].Name}
+	}
 	if err != nil {
 		selected := projectNames
 		if len(selected) == 0 {
@@ -619,19 +699,14 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 	}
 	defer st.Close()
 
-	// Create searcher with default config
-	searchCfg := config.SearchConfig{
-		Hybrid: config.HybridConfig{Enabled: false, K: 60},
-		Boost:  config.DefaultConfig().Search.Boost,
-	}
+	// Create searcher with the workspace's search config — hybrid is
+	// config-driven (workspace.yaml search.hybrid), never hardcoded here.
+	searchCfg := ws.EffectiveSearchConfig()
 	searcher := search.NewSearcher(st, emb, searchCfg)
 
 	// Construct full path prefix for database query. Database stores paths as:
-	// workspaceName/projectName/relativePath. When a single project is specified,
-	// include it in the path prefix to push filtering to database level. If no
-	// project is specified but a user path is provided, we must search using the
-	// workspace prefix and perform post-filtering to match the relative path
-	// across any project (since project name sits between workspace and user path).
+	// workspaceName/projectName/relativePath, so the prefix can include the
+	// project (and user path) only when a single project was resolved.
 	fullPathPrefix := ws.Name + "/"
 	singleProject := ""
 	if len(resolvedProjects) == 1 {
@@ -639,14 +714,25 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 		fullPathPrefix += singleProject + "/"
 	}
 
-	// Add path prefix if provided
-	if normalizedPath != "" {
+	// Add path prefix if provided. Only push the user path down into the
+	// database prefix when a single project was resolved — otherwise the
+	// project-name segment sits between the workspace and the user path
+	// (stored paths look like workspace/project/relative), so the pushdown
+	// prefix would match nothing. In that case search with the workspace
+	// prefix only and let the post-filter below match the relative path.
+	if normalizedPath != "" && singleProject != "" {
 		fullPathPrefix += normalizedPath
 	}
 
-	// Search
+	// Search. When the path filter can't be pushed down (no single project
+	// resolved), over-fetch before post-filtering so hits from other projects
+	// don't starve out valid matches under the requested path.
+	fetchLimit := limit
+	if singleProject == "" && normalizedPath != "" {
+		fetchLimit = limit * 4
+	}
 	var results []store.SearchResult
-	results, err = searcher.Search(ctx, query, limit, fullPathPrefix)
+	results, legTimings, err = searcher.SearchWithTimings(ctx, query, fetchLimit, fullPathPrefix)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
 	}
@@ -666,6 +752,9 @@ func (s *Server) handleWorkspaceSearch(ctx context.Context, query string, limit 
 			}
 		}
 		results = filtered
+		if len(results) > limit {
+			results = results[:limit]
+		}
 	}
 
 	// Filter by projects if specified
@@ -777,7 +866,7 @@ func validateWorkspacePathForProjects(normalizedPath string, ws *config.Workspac
 			"no project roots available for selected projects",
 		)
 	}
-	if pathPrefixMatchesProjectRoots(normalizedPath, roots) {
+	if pathPrefixAllowedByProjectRoots(normalizedPath, roots) {
 		return ""
 	}
 
@@ -790,7 +879,13 @@ func validateWorkspacePathForProjects(normalizedPath string, ws *config.Workspac
 	)
 }
 
-func pathPrefixMatchesProjectRoots(pathPrefix string, projectRoots []string) bool {
+// pathPrefixAllowedByProjectRoots reports whether a path prefix may be used.
+// A prefix is allowed when it plausibly matches a project root's contents; a
+// root that cannot be read (project files not on this host — e.g. a server
+// querying a shared remote index) can neither confirm nor refute the prefix,
+// so it must not cause a rejection. The store-side path filter decides
+// actual relevance.
+func pathPrefixAllowedByProjectRoots(pathPrefix string, projectRoots []string) bool {
 	trimmed := strings.Trim(strings.TrimSpace(pathPrefix), "/")
 	if trimmed == "" || trimmed == "." {
 		return true
@@ -805,6 +900,12 @@ func pathPrefixMatchesProjectRoots(pathPrefix string, projectRoots []string) boo
 		return true
 	}
 
+	// A host that only queries a shared remote index may not have the project
+	// files on its local filesystem. Unreadable roots cannot verify (or
+	// disprove) the prefix, so they must not cause a rejection — the
+	// store-side path filter decides relevance. Reject only when every root
+	// was locally checked and none matched.
+	unverifiable := false
 	for _, root := range projectRoots {
 		if root == "" {
 			continue
@@ -815,6 +916,7 @@ func pathPrefixMatchesProjectRoots(pathPrefix string, projectRoots []string) boo
 		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
+			unverifiable = true
 			continue
 		}
 		for _, entry := range entries {
@@ -823,7 +925,7 @@ func pathPrefixMatchesProjectRoots(pathPrefix string, projectRoots []string) boo
 			}
 		}
 	}
-	return false
+	return unverifiable
 }
 
 func selectWorkspaceProjects(ws *config.Workspace, selectedProjects []string) []config.ProjectEntry {
@@ -928,6 +1030,52 @@ func workspacePathExamples(projects []config.ProjectEntry) []string {
 	return examples
 }
 
+// capCallGraph trims a call graph to at most maxNodes, keeping the root and
+// breadth-first-collected nodes stable by name order, and drops edges that
+// reference removed nodes. Marks the graph truncated when anything was cut.
+func capCallGraph(g *trace.CallGraph, maxNodes int) {
+	if g == nil {
+		return
+	}
+	maxEdges := maxNodes * 2
+
+	// Edge-only overflow still counts as truncation.
+	if len(g.Nodes) > maxNodes || len(g.Edges) > maxEdges {
+		g.Truncated = true
+	}
+
+	if len(g.Nodes) > maxNodes {
+		kept := make(map[string]bool, maxNodes)
+		kept[g.Root] = true
+		for name := range g.Nodes {
+			if len(kept) >= maxNodes {
+				break
+			}
+			kept[name] = true
+		}
+		nodes := make(map[string]trace.Symbol, len(kept))
+		for name, sym := range g.Nodes {
+			if kept[name] {
+				nodes[name] = sym
+			}
+		}
+		g.Nodes = nodes
+	}
+
+	edges := make([]trace.CallEdge, 0, len(g.Edges))
+	for _, e := range g.Edges {
+		if len(edges) >= maxEdges {
+			break
+		}
+		if _, ok := g.Nodes[e.Caller]; ok {
+			if _, ok := g.Nodes[e.Callee]; ok {
+				edges = append(edges, e)
+			}
+		}
+	}
+	g.Edges = edges
+}
+
 func buildWorkspacePathValidationError(path string, selectedProjects, selectedProjectRoots, exampleValidPaths []string, details string) string {
 	sort.Strings(selectedProjects)
 	sort.Strings(selectedProjectRoots)
@@ -1004,7 +1152,7 @@ func (s *Server) createWorkspaceStore(ctx context.Context, ws *config.Workspace)
 
 	switch ws.Store.Backend {
 	case "postgres":
-		return store.NewPostgresStore(ctx, ws.Store.Postgres.DSN, projectID, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
+		return store.NewPostgresReadStore(ctx, ws.Store.Postgres.DSN, projectID, ws.Embedder.GetDimensions(), ws.Embedder.CacheNamespace())
 	case "qdrant":
 		collectionName := ws.Store.Qdrant.Collection
 		if collectionName == "" {
@@ -1161,7 +1309,14 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 					log.Printf("Warning: failed to lookup caller symbol %q: %v", ref.CallerName, err)
 				}
 				if len(callerSyms) > 0 {
-					callerSym = callerSyms[0]
+					// Prefer the definition in the caller's own file —
+					// same-name symbols in other files (or languages) must
+					// not be shown as this caller's definition.
+					if picked := trace.PickSymbolForFile(callerSyms, ref.CallerFile); picked != nil {
+						callerSym = *picked
+					} else {
+						callerSym = callerSyms[0]
+					}
 					break
 				}
 			}
@@ -1199,7 +1354,14 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 					log.Printf("Warning: failed to lookup caller symbol %q: %v", ref.CallerName, err)
 				}
 				if len(callerSyms) > 0 {
-					callerSym = callerSyms[0]
+					// Prefer the definition in the caller's own file —
+					// same-name symbols in other files (or languages) must
+					// not be shown as this caller's definition.
+					if picked := trace.PickSymbolForFile(callerSyms, ref.CallerFile); picked != nil {
+						callerSym = *picked
+					} else {
+						callerSym = callerSyms[0]
+					}
 					break
 				}
 			}
@@ -1340,7 +1502,14 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 					log.Printf("Warning: failed to lookup callee symbol %q: %v", ref.SymbolName, err)
 				}
 				if len(calleeSyms) > 0 {
-					calleeSym = calleeSyms[0]
+					// Prefer the definition in the call site's own file; a
+					// same-name function elsewhere (mocks, other languages)
+					// must not be shown as this callee's definition.
+					if picked := trace.PickSymbolForFile(calleeSyms, ref.File); picked != nil {
+						calleeSym = *picked
+					} else {
+						calleeSym = calleeSyms[0]
+					}
 					break
 				}
 			}
@@ -1378,7 +1547,14 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 					log.Printf("Warning: failed to lookup callee symbol %q: %v", ref.SymbolName, err)
 				}
 				if len(calleeSyms) > 0 {
-					calleeSym = calleeSyms[0]
+					// Prefer the definition in the call site's own file; a
+					// same-name function elsewhere (mocks, other languages)
+					// must not be shown as this callee's definition.
+					if picked := trace.PickSymbolForFile(calleeSyms, ref.File); picked != nil {
+						calleeSym = *picked
+					} else {
+						calleeSym = calleeSyms[0]
+					}
 					break
 				}
 			}
@@ -1430,6 +1606,16 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 		depth = 2
 	}
 
+	// Bound the graph size — hub symbols (_process, _ready) at depth >= 2
+	// otherwise produce graphs far past tool token limits.
+	limit := request.GetInt("limit", 50)
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 300 {
+		limit = 300
+	}
+
 	format := request.GetString("format", "json")
 	workspace := s.resolveWorkspace(request.GetString("workspace", ""))
 	project := request.GetString("project", "")
@@ -1460,6 +1646,9 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 			if graphErr != nil {
 				continue
 			}
+			if graph.Truncated {
+				merged.Truncated = true
+			}
 			for name, sym := range graph.Nodes {
 				if _, exists := merged.Nodes[name]; !exists {
 					merged.Nodes[name] = sym
@@ -1473,6 +1662,8 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 				}
 			}
 		}
+
+		capCallGraph(merged, limit)
 
 		result := trace.TraceResult{
 			Query: symbolName,
@@ -1507,6 +1698,7 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to build call graph: %v", err)), nil
 	}
+	capCallGraph(graph, limit)
 
 	result := trace.TraceResult{
 		Query: symbolName,
@@ -1845,7 +2037,7 @@ func (s *Server) handleIndexStatus(ctx context.Context, request mcp.CallToolRequ
 		}
 		ws, err := wsCfg.GetWorkspace(workspace)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("workspace not found: %v", err)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("workspace not found: %v. %s", err, workspaceDiscoveryHint(wsCfg.ListWorkspaces()))), nil
 		}
 
 		wsStatus := WorkspaceIndexStatus{
@@ -1855,12 +2047,21 @@ func (s *Server) handleIndexStatus(ctx context.Context, request mcp.CallToolRequ
 			Model:     ws.Embedder.Model,
 		}
 
+		usePostgres := ws.Store.Backend == "postgres" && ws.Store.Postgres.DSN != ""
 		for _, p := range ws.Projects {
 			ps := WorkspaceProjectStatus{
 				Name: p.Name,
 				Path: p.Path,
 			}
-			ss := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(p.Path))
+			var ss trace.SymbolStore
+			if usePostgres {
+				if pgStore, pgErr := trace.NewPostgresSymbolStore(ctx, ws.Store.Postgres.DSN, ws.Name, p.Name); pgErr == nil {
+					ss = pgStore
+				}
+			}
+			if ss == nil {
+				ss = trace.NewGOBSymbolStore(config.GetSymbolIndexPath(p.Path))
+			}
 			if loadErr := ss.Load(ctx); loadErr == nil {
 				if symbolStats, statsErr := ss.GetStats(ctx); statsErr == nil && symbolStats.TotalSymbols > 0 {
 					ps.SymbolsReady = true
@@ -1923,7 +2124,7 @@ func (s *Server) handleIndexStatus(ctx context.Context, request mcp.CallToolRequ
 	}
 
 	// Check RPG status
-	rpgSt, _, rpgErr := s.tryLoadRPG(ctx)
+	rpgSt, _, _, rpgErr := s.tryLoadRPG(ctx)
 	if rpgErr != nil && !errors.Is(rpgErr, rpg.ErrRPGIndexOutdated) {
 		log.Printf("Warning: failed to load RPG status: %v", rpgErr)
 	}
@@ -2002,10 +2203,12 @@ func (s *Server) handleListProjects(ctx context.Context, request mcp.CallToolReq
 		return mcp.NewToolResultError(fmt.Sprintf("failed to load workspace configuration: %v", err)), nil
 	}
 
-	// Get specific workspace
-	wsEntry, exists := wsConfig.Workspaces[workspace]
-	if !exists {
-		return mcp.NewToolResultError(fmt.Sprintf("workspace '%s' not found", workspace)), nil
+	// Get specific workspace through GetWorkspace like the other paths so the
+	// not-found message shares their shape (and a missing config file fails
+	// as not-found instead of panicking on the nil map).
+	wsEntry, wsErr := wsConfig.GetWorkspace(workspace)
+	if wsErr != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("workspace not found: %v. %s", wsErr, workspaceDiscoveryHint(wsConfig.ListWorkspaces()))), nil
 	}
 
 	// Build projects list from wsEntry.Projects (slice of ProjectEntry)
@@ -2139,31 +2342,69 @@ func formatBytes(b int64) string {
 }
 
 // tryLoadRPG attempts to load the RPG store. Returns nil values if RPG is disabled or unavailable.
-func (s *Server) tryLoadRPG(ctx context.Context) (rpg.RPGStore, *rpg.QueryEngine, error) {
+func (s *Server) tryLoadRPG(ctx context.Context) (rpg.RPGStore, *rpg.QueryEngine, *rpg.ScopeSelection, error) {
+	return s.tryLoadRPGForScope(ctx, "", "")
+}
+
+// tryLoadRPGForScope attempts to load the RPG store for a query scope. With a
+// workspace, the shared rpg.LoadWorkspaceRPG loader resolves the project
+// entries from the workspace config — RPG is configured per project — and the
+// first project with RPG enabled and a non-empty index wins. Without a
+// workspace, the server's own project root is used (single-project mode).
+// Both paths go through the shared loaders in rpg/scope.go so the CLI and the
+// MCP server read through one code path.
+func (s *Server) tryLoadRPGForScope(ctx context.Context, workspaceName, projectName string) (rpg.RPGStore, *rpg.QueryEngine, *rpg.ScopeSelection, error) {
+	if workspaceName != "" {
+		return s.tryLoadWorkspaceRPG(ctx, workspaceName, projectName)
+	}
 	if s.projectRoot == "" {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
-	cfg, err := config.Load(s.projectRoot)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to load config: %w", err)
+	store, qe, err := rpg.LoadLocalRPGForRoot(ctx, s.projectRoot)
+	if errors.Is(err, rpg.ErrRPGIndexEmpty) {
+		return nil, nil, nil, nil
 	}
-	if !cfg.RPG.Enabled {
-		return nil, nil, nil
-	}
-	rpgStore := rpg.NewGOBRPGStore(config.GetRPGIndexPath(s.projectRoot))
-	if err := rpgStore.Load(ctx); err != nil {
-		if errors.Is(err, rpg.ErrRPGIndexOutdated) {
-			return nil, nil, rpg.ErrRPGIndexOutdated
+	return store, qe, nil, err
+}
+
+// tryLoadWorkspaceRPG maps the shared loader's sentinels to the MCP-facing
+// contract: a disabled/empty workspace yields no enrichment (nil), not an
+// error.
+func (s *Server) tryLoadWorkspaceRPG(ctx context.Context, workspaceName, projectName string) (rpg.RPGStore, *rpg.QueryEngine, *rpg.ScopeSelection, error) {
+	// Pre-resolve the workspace so an unknown name fails with the
+	// self-correcting discovery hint, matching the other workspace MCP
+	// paths; without a config (or on read errors) fall through and let the
+	// shared loader produce its own diagnostics.
+	wsCfg, cfgErr := config.LoadWorkspaceConfig()
+	if cfgErr == nil && wsCfg != nil {
+		if _, wsErr := wsCfg.GetWorkspace(workspaceName); wsErr != nil {
+			return nil, nil, nil, fmt.Errorf("workspace not found: %v. %s", wsErr, workspaceDiscoveryHint(wsCfg.ListWorkspaces()))
 		}
-		return nil, nil, fmt.Errorf("failed to load RPG store: %w", err)
 	}
-	graph := rpgStore.GetGraph()
-	if graph.Stats().TotalNodes == 0 {
-		rpgStore.Close()
-		return nil, nil, nil
+	store, qe, sel, err := rpg.LoadWorkspaceRPG(ctx, workspaceName, projectName)
+	if err != nil && errors.Is(err, rpg.ErrRPGIndexEmpty) {
+		return nil, nil, nil, nil
 	}
-	qe := rpg.NewQueryEngine(graph)
-	return rpgStore, qe, nil
+	return store, qe, sel, err
+}
+
+// rpgImplicitDisclosure wraps an RPG payload with the implicit-scope
+// disclosure when the loader picked a project the caller did not name. The
+// wrapper is additive: an explicit project call keeps the historical payload
+// shape.
+func rpgImplicitDisclosure(sel *rpg.ScopeSelection, key string, payload any) (any, bool) {
+	if sel == nil || !sel.Implicit {
+		return nil, false
+	}
+	return map[string]any{
+		"scope": map[string]any{
+			"workspace":  sel.Workspace,
+			"project":    sel.Project,
+			"implicit":   true,
+			"disclosure": "no project parameter was given; the server picked this project implicitly (first non-empty RPG index). Pass project explicitly to target a specific project.",
+		},
+		key: payload,
+	}, true
 }
 
 // handleRPGSearch handles the grepai_rpg_search tool call.
@@ -2177,6 +2418,8 @@ func (s *Server) handleRPGSearch(ctx context.Context, request mcp.CallToolReques
 	kindsStr := request.GetString("kinds", "")
 	limit := request.GetInt("limit", 10)
 	format := request.GetString("format", "json")
+	workspace := s.resolveWorkspace(request.GetString("workspace", ""))
+	project := request.GetString("project", "")
 
 	// Validate format
 	if format != "json" && format != "toon" {
@@ -2184,7 +2427,7 @@ func (s *Server) handleRPGSearch(ctx context.Context, request mcp.CallToolReques
 	}
 
 	// Load RPG
-	rpgSt, qe, loadErr := s.tryLoadRPG(ctx)
+	rpgSt, qe, sel, loadErr := s.tryLoadRPGForScope(ctx, workspace, project)
 	if errors.Is(loadErr, rpg.ErrRPGIndexOutdated) {
 		return mcp.NewToolResultError("RPG index is outdated; run 'grepai watch' to rebuild"), nil
 	}
@@ -2235,8 +2478,13 @@ func (s *Server) handleRPGSearch(ctx context.Context, request mcp.CallToolReques
 		return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
 	}
 
-	// Encode output
-	output, err := encodeOutput(results, format)
+	// Encode output; an implicit project pick must be disclosed in-band so
+	// the client can tell which project's graph answered.
+	payload := any(results)
+	if wrapped, disclosed := rpgImplicitDisclosure(sel, "results", results); disclosed {
+		payload = wrapped
+	}
+	output, err := encodeOutput(payload, format)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to encode results: %v", err)), nil
 	}
@@ -2252,6 +2500,8 @@ func (s *Server) handleRPGFetch(ctx context.Context, request mcp.CallToolRequest
 	}
 
 	format := request.GetString("format", "json")
+	workspace := s.resolveWorkspace(request.GetString("workspace", ""))
+	project := request.GetString("project", "")
 
 	// Validate format
 	if format != "json" && format != "toon" {
@@ -2259,7 +2509,7 @@ func (s *Server) handleRPGFetch(ctx context.Context, request mcp.CallToolRequest
 	}
 
 	// Load RPG
-	rpgSt, qe, loadErr := s.tryLoadRPG(ctx)
+	rpgSt, qe, sel, loadErr := s.tryLoadRPGForScope(ctx, workspace, project)
 	if errors.Is(loadErr, rpg.ErrRPGIndexOutdated) {
 		return mcp.NewToolResultError("RPG index is outdated; run 'grepai watch' to rebuild"), nil
 	}
@@ -2281,8 +2531,12 @@ func (s *Server) handleRPGFetch(ctx context.Context, request mcp.CallToolRequest
 		return mcp.NewToolResultError(fmt.Sprintf("node not found: %s", nodeID)), nil
 	}
 
-	// Encode output
-	output, err := encodeOutput(result, format)
+	// Encode output; implicit project pick disclosed in-band.
+	payload := any(result)
+	if wrapped, disclosed := rpgImplicitDisclosure(sel, "result", result); disclosed {
+		payload = wrapped
+	}
+	output, err := encodeOutput(payload, format)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to encode result: %v", err)), nil
 	}
@@ -2302,6 +2556,8 @@ func (s *Server) handleRPGExplore(ctx context.Context, request mcp.CallToolReque
 	edgeTypesStr := request.GetString("edge_types", "")
 	limit := request.GetInt("limit", 100)
 	format := request.GetString("format", "json")
+	workspace := s.resolveWorkspace(request.GetString("workspace", ""))
+	project := request.GetString("project", "")
 
 	// Validate format
 	if format != "json" && format != "toon" {
@@ -2314,7 +2570,7 @@ func (s *Server) handleRPGExplore(ctx context.Context, request mcp.CallToolReque
 	}
 
 	// Load RPG
-	rpgSt, qe, loadErr := s.tryLoadRPG(ctx)
+	rpgSt, qe, sel, loadErr := s.tryLoadRPGForScope(ctx, workspace, project)
 	if errors.Is(loadErr, rpg.ErrRPGIndexOutdated) {
 		return mcp.NewToolResultError("RPG index is outdated; run 'grepai watch' to rebuild"), nil
 	}
@@ -2370,8 +2626,12 @@ func (s *Server) handleRPGExplore(ctx context.Context, request mcp.CallToolReque
 		return mcp.NewToolResultError(fmt.Sprintf("start node not found: %s", startNodeID)), nil
 	}
 
-	// Encode output
-	output, err := encodeOutput(result, format)
+	// Encode output; implicit project pick disclosed in-band.
+	payload := any(result)
+	if wrapped, disclosed := rpgImplicitDisclosure(sel, "result", result); disclosed {
+		payload = wrapped
+	}
+	output, err := encodeOutput(payload, format)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to encode result: %v", err)), nil
 	}

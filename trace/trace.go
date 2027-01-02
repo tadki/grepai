@@ -107,6 +107,9 @@ type CallGraph struct {
 	Nodes map[string]Symbol `json:"nodes"`
 	Edges []CallEdge        `json:"edges"`
 	Depth int               `json:"depth"`
+	// Truncated is set when traversal hit the node/edge budget — common for
+	// hub symbols like _ready queried at depth >= 2.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // SymbolStats contains index statistics.
@@ -192,4 +195,22 @@ type SymbolStore interface {
 
 	// GetStats returns statistics about the symbol index.
 	GetStats(ctx context.Context) (*SymbolStats, error)
+}
+
+// PickSymbolForFile returns the symbol definition that lives in the given
+// file, falling back to the first definition. Callers use it to keep
+// same-name symbols from cross-linking (a Python simulate must not be shown
+// as the definition of a GDScript simulate calling _process).
+func PickSymbolForFile(symbols []Symbol, file string) *Symbol {
+	if len(symbols) == 0 {
+		return nil
+	}
+	if file != "" {
+		for i := range symbols {
+			if symbols[i].File == file {
+				return &symbols[i]
+			}
+		}
+	}
+	return &symbols[0]
 }

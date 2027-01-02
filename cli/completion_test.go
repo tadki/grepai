@@ -114,7 +114,11 @@ func TestCompleteProjectNames_should_return_project_names(t *testing.T) {
 	// Write workspace config to the expected location
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
 	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
 
 	if err := config.SaveWorkspaceConfig(wsCfg); err != nil {
 		t.Fatalf("failed to save test workspace config: %v", err)
@@ -158,7 +162,11 @@ func TestRefsProjectCompletion_should_return_workspace_projects(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
 	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
 
 	wsCfg := &config.WorkspaceConfig{
 		Version: 1,
@@ -193,4 +201,80 @@ func TestRefsProjectCompletion_should_return_workspace_projects(t *testing.T) {
 			t.Fatalf("expected project completion output to contain %q, got: %s", project, output)
 		}
 	}
+}
+
+// TestRPGCompletion_should_suggest_workspaces_and_projects locks the rpg
+// commands' flag completions: without registration, `grepai rpg search
+// --workspace <TAB>` falls back to file completion instead of workspace names.
+func TestRPGCompletion_should_suggest_workspaces_and_projects(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	os.Setenv("HOME", tmpDir)
+	// os.UserHomeDir reads USERPROFILE on windows; sandbox both.
+	oldUserProfile := os.Getenv("USERPROFILE")
+	os.Setenv("USERPROFILE", tmpDir)
+	defer os.Setenv("HOME", oldHome)
+	defer os.Setenv("USERPROFILE", oldUserProfile)
+
+	// Flag parsing during __complete binds the package-level rpg globals;
+	// restore them so later tests don't inherit a phantom --workspace.
+	oldWS, oldProj := rpgWorkspace, rpgProject
+	defer func() { rpgWorkspace = oldWS; rpgProject = oldProj }()
+
+	wsCfg := &config.WorkspaceConfig{
+		Version: 1,
+		Workspaces: map[string]config.Workspace{
+			"test-ws": {
+				Name: "test-ws",
+				Projects: []config.ProjectEntry{
+					{Name: "frontend", Path: "/tmp/frontend"},
+					{Name: "backend", Path: "/tmp/backend"},
+				},
+			},
+		},
+	}
+	if err := config.SaveWorkspaceConfig(wsCfg); err != nil {
+		t.Fatalf("failed to save test workspace config: %v", err)
+	}
+
+	for _, cmd := range []string{"search", "fetch", "explore"} {
+		var buf bytes.Buffer
+		rootCmd.SetOut(&buf)
+		rootCmd.SetErr(&buf)
+		rootCmd.SetArgs([]string{"__complete", "rpg", cmd, "--workspace", ""})
+
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("__complete rpg %s --workspace failed: %v", cmd, err)
+		}
+		if !strings.Contains(buf.String(), "test-ws") {
+			t.Fatalf("rpg %s --workspace completion missing test-ws, got: %s", cmd, buf.String())
+		}
+
+		buf.Reset()
+		rootCmd.SetArgs([]string{"__complete", "rpg", cmd, "--workspace", "test-ws", "--project", ""})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("__complete rpg %s --project failed: %v", cmd, err)
+		}
+		output := buf.String()
+		for _, project := range []string{"frontend", "backend"} {
+			if !strings.Contains(output, project) {
+				t.Fatalf("rpg %s --project completion missing %q, got: %s", cmd, project, output)
+			}
+		}
+
+		// --project without a workspace must suggest nothing (the flag
+		// requires a workspace; offering project names here would lie).
+		// Pass --workspace "" explicitly: cobra persists flag values across
+		// Execute calls in-process, and the previous iteration set test-ws.
+		buf.Reset()
+		rootCmd.SetArgs([]string{"__complete", "rpg", cmd, "--workspace", "", "--project", ""})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("__complete rpg %s --project without workspace failed: %v", cmd, err)
+		}
+		if strings.Contains(buf.String(), "frontend") || strings.Contains(buf.String(), "backend") {
+			t.Fatalf("rpg %s --project must suggest nothing without --workspace, got: %s", cmd, buf.String())
+		}
+	}
+	rootCmd.SetOut(nil)
+	rootCmd.SetErr(nil)
 }
