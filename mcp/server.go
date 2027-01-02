@@ -1172,43 +1172,6 @@ func (s *Server) resolveWorkspace(workspace string) string {
 	return workspace
 }
 
-// enrichTraceSymbols enriches trace symbols with RPG feature paths.
-// It loads the RPG store once and enriches all provided symbols in one pass.
-func (s *Server) enrichTraceSymbols(ctx context.Context, symbols ...*trace.Symbol) {
-	if s.projectRoot == "" {
-		return
-	}
-	cfg, err := config.Load(s.projectRoot)
-	if err != nil || !cfg.RPG.Enabled {
-		return
-	}
-	rpgStore := rpg.NewGOBRPGStore(config.GetRPGIndexPath(s.projectRoot))
-	if err := rpgStore.Load(ctx); err != nil {
-		log.Printf("Warning: RPG enrichment unavailable for trace: %v", err)
-		return
-	}
-	defer rpgStore.Close()
-
-	graph := rpgStore.GetGraph()
-	qe := rpg.NewQueryEngine(graph)
-
-	for _, sym := range symbols {
-		if sym == nil || sym.File == "" {
-			continue
-		}
-		nodes := graph.GetNodesByFile(sym.File)
-		for _, n := range nodes {
-			if n.Kind == rpg.KindSymbol && n.SymbolName == sym.Name {
-				fetchResult, fetchErr := qe.FetchNode(ctx, rpg.FetchNodeRequest{NodeID: n.ID})
-				if fetchErr == nil && fetchResult != nil {
-					sym.FeaturePath = fetchResult.FeaturePath
-				}
-				break
-			}
-		}
-	}
-}
-
 // handleTraceCallers handles the grepai_trace_callers tool call.
 func (s *Server) handleTraceCallers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	symbolName, err := request.RequireString("symbol")
@@ -1242,7 +1205,7 @@ func (s *Server) handleTraceCallers(ctx context.Context, request mcp.CallToolReq
 		return mcp.NewToolResultError("trace requires a project context; use --workspace parameter or start mcp-serve from a project directory"), nil
 	}
 
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to load symbol index: %v. Run 'grepai watch' first", err)), nil
 	}
@@ -1261,8 +1224,9 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 	// Aggregate results across stores
 	var firstSymbol *trace.Symbol
 	var allRefs []trace.Reference
+	firstStore := traceOwnerUnknown
 
-	for _, ss := range stores {
+	for si, ss := range stores {
 		symbols, err := ss.LookupSymbol(ctx, symbolName)
 		if err != nil {
 			log.Printf("Warning: failed to lookup symbol %q: %v", symbolName, err)
@@ -1270,6 +1234,7 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 		if len(symbols) > 0 && firstSymbol == nil {
 			sym := symbols[0]
 			firstSymbol = &sym
+			firstStore = si
 		}
 		refs, err := ss.LookupCallers(ctx, symbolName)
 		if err != nil {
@@ -1301,28 +1266,10 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 			Callers: make([]CallerInfoCompact, 0, len(allRefs)),
 		}
 
+		owners := []int{firstStore}
 		for _, ref := range allRefs {
-			var callerSym trace.Symbol
-			for _, ss := range stores {
-				callerSyms, err := ss.LookupSymbol(ctx, ref.CallerName)
-				if err != nil {
-					log.Printf("Warning: failed to lookup caller symbol %q: %v", ref.CallerName, err)
-				}
-				if len(callerSyms) > 0 {
-					// Prefer the definition in the caller's own file —
-					// same-name symbols in other files (or languages) must
-					// not be shown as this caller's definition.
-					if picked := trace.PickSymbolForFile(callerSyms, ref.CallerFile); picked != nil {
-						callerSym = *picked
-					} else {
-						callerSym = callerSyms[0]
-					}
-					break
-				}
-			}
-			if callerSym.Name == "" {
-				callerSym = trace.Symbol{Name: ref.CallerName, File: ref.CallerFile, Line: ref.CallerLine}
-			}
+			callerSym, owner := resolveTraceRefSymbol(ctx, stores, ref.CallerName, ref.CallerFile, "caller",
+				trace.Symbol{Name: ref.CallerName, File: ref.CallerFile, Line: ref.CallerLine})
 			resultCompact.Callers = append(resultCompact.Callers, CallerInfoCompact{
 				Symbol: callerSym,
 				CallSite: CallSiteCompact{
@@ -1330,6 +1277,7 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 					Line: ref.Line,
 				},
 			})
+			owners = append(owners, owner)
 		}
 
 		// Enrich with RPG
@@ -1337,7 +1285,7 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 		for i := range resultCompact.Callers {
 			symPtrs = append(symPtrs, &resultCompact.Callers[i].Symbol)
 		}
-		s.enrichTraceSymbols(ctx, symPtrs...)
+		s.enrichTraceSymbols(ctx, stores, owners, symPtrs)
 
 		data = resultCompact
 	} else {
@@ -1346,28 +1294,10 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 			Mode:   "fast",
 			Symbol: firstSymbol,
 		}
+		owners := []int{firstStore}
 		for _, ref := range allRefs {
-			var callerSym trace.Symbol
-			for _, ss := range stores {
-				callerSyms, err := ss.LookupSymbol(ctx, ref.CallerName)
-				if err != nil {
-					log.Printf("Warning: failed to lookup caller symbol %q: %v", ref.CallerName, err)
-				}
-				if len(callerSyms) > 0 {
-					// Prefer the definition in the caller's own file —
-					// same-name symbols in other files (or languages) must
-					// not be shown as this caller's definition.
-					if picked := trace.PickSymbolForFile(callerSyms, ref.CallerFile); picked != nil {
-						callerSym = *picked
-					} else {
-						callerSym = callerSyms[0]
-					}
-					break
-				}
-			}
-			if callerSym.Name == "" {
-				callerSym = trace.Symbol{Name: ref.CallerName, File: ref.CallerFile, Line: ref.CallerLine}
-			}
+			callerSym, owner := resolveTraceRefSymbol(ctx, stores, ref.CallerName, ref.CallerFile, "caller",
+				trace.Symbol{Name: ref.CallerName, File: ref.CallerFile, Line: ref.CallerLine})
 			result.Callers = append(result.Callers, trace.CallerInfo{
 				Symbol: callerSym,
 				CallSite: trace.CallSite{
@@ -1376,6 +1306,7 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 					Context: ref.Context,
 				},
 			})
+			owners = append(owners, owner)
 		}
 
 		// Enrich with RPG
@@ -1383,7 +1314,7 @@ func (s *Server) handleTraceCallersFromStores(ctx context.Context, symbolName st
 		for i := range result.Callers {
 			symPtrs = append(symPtrs, &result.Callers[i].Symbol)
 		}
-		s.enrichTraceSymbols(ctx, symPtrs...)
+		s.enrichTraceSymbols(ctx, stores, owners, symPtrs)
 
 		data = result
 	}
@@ -1434,7 +1365,7 @@ func (s *Server) handleTraceCallees(ctx context.Context, request mcp.CallToolReq
 		return mcp.NewToolResultError("trace requires a project context; use --workspace parameter or start mcp-serve from a project directory"), nil
 	}
 
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to load symbol index: %v. Run 'grepai watch' first", err)), nil
 	}
@@ -1452,8 +1383,9 @@ func (s *Server) handleTraceCallees(ctx context.Context, request mcp.CallToolReq
 func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName string, compact bool, format string, stores []trace.SymbolStore) (*mcp.CallToolResult, error) {
 	var firstSymbol *trace.Symbol
 	var allRefs []trace.Reference
+	firstStore := traceOwnerUnknown
 
-	for _, ss := range stores {
+	for si, ss := range stores {
 		symbols, err := ss.LookupSymbol(ctx, symbolName)
 		if err != nil {
 			log.Printf("Warning: failed to lookup symbol %q: %v", symbolName, err)
@@ -1462,6 +1394,7 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 			if firstSymbol == nil {
 				sym := symbols[0]
 				firstSymbol = &sym
+				firstStore = si
 			}
 			refs, err := ss.LookupCallees(ctx, symbolName, symbols[0].File)
 			if err != nil {
@@ -1494,28 +1427,10 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 			Callees: make([]CalleeInfoCompact, 0, len(allRefs)),
 		}
 
+		owners := []int{firstStore}
 		for _, ref := range allRefs {
-			var calleeSym trace.Symbol
-			for _, ss := range stores {
-				calleeSyms, err := ss.LookupSymbol(ctx, ref.SymbolName)
-				if err != nil {
-					log.Printf("Warning: failed to lookup callee symbol %q: %v", ref.SymbolName, err)
-				}
-				if len(calleeSyms) > 0 {
-					// Prefer the definition in the call site's own file; a
-					// same-name function elsewhere (mocks, other languages)
-					// must not be shown as this callee's definition.
-					if picked := trace.PickSymbolForFile(calleeSyms, ref.File); picked != nil {
-						calleeSym = *picked
-					} else {
-						calleeSym = calleeSyms[0]
-					}
-					break
-				}
-			}
-			if calleeSym.Name == "" {
-				calleeSym = trace.Symbol{Name: ref.SymbolName}
-			}
+			calleeSym, owner := resolveTraceRefSymbol(ctx, stores, ref.SymbolName, ref.File, "callee",
+				trace.Symbol{Name: ref.SymbolName})
 			resultCompact.Callees = append(resultCompact.Callees, CalleeInfoCompact{
 				Symbol: calleeSym,
 				CallSite: CallSiteCompact{
@@ -1523,6 +1438,7 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 					Line: ref.Line,
 				},
 			})
+			owners = append(owners, owner)
 		}
 
 		// Enrich with RPG
@@ -1530,7 +1446,7 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 		for i := range resultCompact.Callees {
 			symPtrs = append(symPtrs, &resultCompact.Callees[i].Symbol)
 		}
-		s.enrichTraceSymbols(ctx, symPtrs...)
+		s.enrichTraceSymbols(ctx, stores, owners, symPtrs)
 
 		data = resultCompact
 	} else {
@@ -1539,28 +1455,10 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 			Mode:   "fast",
 			Symbol: firstSymbol,
 		}
+		owners := []int{firstStore}
 		for _, ref := range allRefs {
-			var calleeSym trace.Symbol
-			for _, ss := range stores {
-				calleeSyms, err := ss.LookupSymbol(ctx, ref.SymbolName)
-				if err != nil {
-					log.Printf("Warning: failed to lookup callee symbol %q: %v", ref.SymbolName, err)
-				}
-				if len(calleeSyms) > 0 {
-					// Prefer the definition in the call site's own file; a
-					// same-name function elsewhere (mocks, other languages)
-					// must not be shown as this callee's definition.
-					if picked := trace.PickSymbolForFile(calleeSyms, ref.File); picked != nil {
-						calleeSym = *picked
-					} else {
-						calleeSym = calleeSyms[0]
-					}
-					break
-				}
-			}
-			if calleeSym.Name == "" {
-				calleeSym = trace.Symbol{Name: ref.SymbolName}
-			}
+			calleeSym, owner := resolveTraceRefSymbol(ctx, stores, ref.SymbolName, ref.File, "callee",
+				trace.Symbol{Name: ref.SymbolName})
 			result.Callees = append(result.Callees, trace.CalleeInfo{
 				Symbol: calleeSym,
 				CallSite: trace.CallSite{
@@ -1569,6 +1467,7 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 					Context: ref.Context,
 				},
 			})
+			owners = append(owners, owner)
 		}
 
 		// Enrich with RPG
@@ -1576,7 +1475,7 @@ func (s *Server) handleTraceCalleesFromStores(ctx context.Context, symbolName st
 		for i := range result.Callees {
 			symPtrs = append(symPtrs, &result.Callees[i].Symbol)
 		}
-		s.enrichTraceSymbols(ctx, symPtrs...)
+		s.enrichTraceSymbols(ctx, stores, owners, symPtrs)
 
 		data = result
 	}
@@ -1640,8 +1539,9 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 			Depth: depth,
 		}
 		edgeSeen := make(map[string]bool)
+		nodeStore := make(map[string]int, len(stores))
 
-		for _, ss := range stores {
+		for si, ss := range stores {
 			graph, graphErr := ss.GetCallGraph(ctx, symbolName, depth)
 			if graphErr != nil {
 				continue
@@ -1652,6 +1552,7 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 			for name, sym := range graph.Nodes {
 				if _, exists := merged.Nodes[name]; !exists {
 					merged.Nodes[name] = sym
+					nodeStore[name] = si
 				}
 			}
 			for _, edge := range graph.Edges {
@@ -1664,6 +1565,7 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 		}
 
 		capCallGraph(merged, limit)
+		s.enrichTraceGraphNodes(ctx, stores, nodeStore, merged)
 
 		result := trace.TraceResult{
 			Query: symbolName,
@@ -1683,7 +1585,7 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 		return mcp.NewToolResultError("trace requires a project context; use --workspace parameter or start mcp-serve from a project directory"), nil
 	}
 
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
+	symbolStore := trace.NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(s.projectRoot))
 	if err := symbolStore.Load(ctx); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to load symbol index: %v. Run 'grepai watch' first", err)), nil
 	}
@@ -1708,21 +1610,11 @@ func (s *Server) handleTraceGraph(ctx context.Context, request mcp.CallToolReque
 
 	// Enrich graph nodes with RPG
 	if result.Graph != nil {
-		// Collect symbols as pointers for enrichment, paired with their map keys
-		type symEntry struct {
-			name string
-			sym  trace.Symbol
+		ownersByName := make(map[string]int, len(result.Graph.Nodes))
+		for name := range result.Graph.Nodes {
+			ownersByName[name] = 0
 		}
-		entries := make([]symEntry, 0, len(result.Graph.Nodes))
-		symPtrs := make([]*trace.Symbol, 0, len(result.Graph.Nodes))
-		for name, sym := range result.Graph.Nodes {
-			entries = append(entries, symEntry{name: name, sym: sym})
-			symPtrs = append(symPtrs, &entries[len(entries)-1].sym)
-		}
-		s.enrichTraceSymbols(ctx, symPtrs...)
-		for _, e := range entries {
-			result.Graph.Nodes[e.name] = e.sym
-		}
+		s.enrichTraceGraphNodes(ctx, []trace.SymbolStore{symbolStore}, ownersByName, result.Graph)
 	}
 
 	output, err := encodeOutput(result, format)

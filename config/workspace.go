@@ -36,13 +36,17 @@ type Workspace struct {
 }
 
 // EffectiveSearchConfig returns the workspace search config with defaults
-// applied: boost rules fall back to the standard defaults, the RRF constant
-// defaults to 60, and an unset hybrid backend falls back to "native". The
-// sqlite path is only defaulted for the fts5 backend, where it resolves to
+// applied: boost rules fall back to the standard defaults only when the
+// workspace did not configure boost itself (an explicit `boost.enabled: false`
+// or custom rules are honored), the RRF constant defaults to 60, and an unset
+// hybrid backend falls back to "native". The sqlite path is only defaulted
+// for the fts5 backend, where it resolves to
 // ~/.cache/grepai-hybrid/<workspace>_fts.sqlite.
 func (w *Workspace) EffectiveSearchConfig() SearchConfig {
 	sc := w.Search
-	sc.Boost = DefaultConfig().Search.Boost
+	if !w.Search.boostSet && isZeroBoostConfig(sc.Boost) {
+		sc.Boost = DefaultConfig().Search.Boost
+	}
 	if sc.Hybrid.Enabled {
 		if sc.Hybrid.Backend == "" {
 			sc.Hybrid.Backend = HybridBackendNative

@@ -254,6 +254,10 @@ type wtPassOptions struct {
 	// backlog and are left to the catch-up executor (§SPEC-026). Rescan mode
 	// ignores it.
 	freshSince time.Time
+	// zeroChunk remembers files that IndexFile answered with zero chunks,
+	// keyed by path to content hash, and survives across passes when shared
+	// by the caller (nil limits it to this pass, keeping §SPEC-024).
+	zeroChunk map[string]string
 }
 
 // wtPassResult reports one pass (§SPEC-023 observability + hand-off).
@@ -324,8 +328,10 @@ type wtScanEntry struct {
 
 // wtScanTree diffs the tree against the cached summaries/deletions. It is the
 // pass's only scan primitive: metadata walk + (for new/changed files only)
-// ScanFile hashing, decisions made in memory from the summaries.
-func wtScanTree(scanner *indexer.Scanner, summaries map[string]store.DocumentSummary, cache map[string]wtScanEntry) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
+// ScanFile hashing, decisions made in memory from the summaries. zeroChunk
+// (path -> hash of content that yielded no chunks) is consulted for the
+// needs decision and pruned of paths that are no longer on disk.
+func wtScanTree(scanner *indexer.Scanner, summaries map[string]store.DocumentSummary, cache map[string]wtScanEntry, zeroChunk map[string]string) (candidates []wtPassCandidate, deletions []string, scanned, skipped int, err error) {
 	metas, _, err := scanner.ScanMetadata()
 	if err != nil {
 		return nil, nil, 0, 0, fmt.Errorf("failed to scan worktree: %w", err)
@@ -334,6 +340,13 @@ func wtScanTree(scanner *indexer.Scanner, summaries map[string]store.DocumentSum
 	present := make(map[string]bool, len(metas))
 	for _, meta := range metas {
 		present[meta.Path] = true
+	}
+	// Zero-chunk files have no document row, so they never appear in
+	// summaries/deletions; drop remembered hashes for paths no longer on disk.
+	for path := range zeroChunk {
+		if !present[path] {
+			delete(zeroChunk, path)
+		}
 	}
 	for path := range summaries {
 		if !present[path] {
@@ -366,6 +379,13 @@ func wtScanTree(scanner *indexer.Scanner, summaries map[string]store.DocumentSum
 		}
 		summary, hasDoc := summaries[meta.Path]
 		needs := !(hasDoc && summary.Hash == file.Hash && summary.ChunkCount > 0)
+		if needs && zeroChunk[file.Path] == file.Hash {
+			// IndexFile already answered zero chunks for this exact content;
+			// it writes no document, so the summaries test alone would queue
+			// the file on every pass. ScanFile returns file.Path verbatim from
+			// the meta.Path passed in, so both keys are the same relative path.
+			needs = false
+		}
 		entry := wtScanEntry{size: meta.Size, mtime: meta.ModTime, needs: needs}
 		if needs {
 			entry.file = *file
@@ -402,6 +422,10 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 		return res, err
 	}
 	cache := make(map[string]wtScanEntry)
+	zeroChunk := opts.zeroChunk
+	if zeroChunk == nil {
+		zeroChunk = make(map[string]string)
+	}
 	counting := newEmbedErrorCounter(emb)
 	idx := indexer.NewIndexer(rootPath, wtStore, counting, chunker, scanner, time.Time{})
 	allowed := func() bool { return opts.guard == nil || opts.guard() }
@@ -417,19 +441,33 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 	// finishIndexFile applies one IndexFile outcome to the pass state: the
 	// file is marked processed for this pass regardless of the outcome (so
 	// zero-chunk files cannot loop, §SPEC-024), a successful embed updates
-	// the summary, and a failed one is only logged and left to the next pass.
-	finishIndexFile := func(file indexer.FileInfo, n int, indexErr error) {
+	// the summary, and a failed one is only logged and left to the next pass
+	// (and never recorded in zeroChunk). A zero-chunk outcome writes a memory
+	// entry and drops any stale document row from earlier non-empty content.
+	finishIndexFile := func(file indexer.FileInfo, n int, indexErr error) error {
 		entry := cache[file.Path]
 		entry.needs = false
 		cache[file.Path] = entry
 		if indexErr != nil {
 			log.Printf("Failed to index %s: %v", file.Path, indexErr)
-			return
+			return nil
 		}
 		if n > 0 {
 			summaries[file.Path] = store.DocumentSummary{Hash: file.Hash, ChunkCount: n}
+			delete(zeroChunk, file.Path)
+			res.indexed++
+			return nil
 		}
+		if _, stale := summaries[file.Path]; stale {
+			if err := wtStore.DeleteDocument(ctx, file.Path); err != nil {
+				return fmt.Errorf("failed to drop stale document for zero-chunk file %s: %w", file.Path, err)
+			}
+			delete(summaries, file.Path)
+			log.Printf("watch-worktrees: dropped stale document for zero-chunk file %s", filepath.ToSlash(filepath.Join(rootPath, file.Path)))
+		}
+		zeroChunk[file.Path] = file.Hash
 		res.indexed++
+		return nil
 	}
 
 	for {
@@ -437,7 +475,7 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			res.aborted = true
 			break
 		}
-		candidates, deletions, scanned, skipped, scanErr := wtScanTree(scanner, summaries, cache)
+		candidates, deletions, scanned, skipped, scanErr := wtScanTree(scanner, summaries, cache, zeroChunk)
 		if scanErr != nil {
 			return res, scanErr
 		}
@@ -480,7 +518,9 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			}
 			target := candidates[0]
 			n, indexErr := idx.IndexFile(ctx, target.file)
-			finishIndexFile(target.file, n, indexErr)
+			if err := finishIndexFile(target.file, n, indexErr); err != nil {
+				return res, err
+			}
 			continue
 		}
 
@@ -510,7 +550,9 @@ func runWorktreePass(ctx context.Context, wtStore store.VectorStore, rootPath st
 			}
 			n, indexErr := idx.IndexFile(indexCtx, c.file)
 			cancelIndex()
-			finishIndexFile(c.file, n, indexErr)
+			if err := finishIndexFile(c.file, n, indexErr); err != nil {
+				return res, err
+			}
 		}
 		res.remaining = len(candidates) - res.indexed
 		if res.remaining < 0 {

@@ -91,7 +91,46 @@ type SearchConfig struct {
 	Boost  BoostConfig  `yaml:"boost"`
 	Hybrid HybridConfig `yaml:"hybrid"`
 	Dedup  DedupConfig  `yaml:"dedup"`
+
+	// boostSet is true when the source YAML carried a boost block. It tells
+	// "never configured" (apply defaults) apart from "explicitly disabled".
+	boostSet bool
 }
+
+// UnmarshalYAML decodes the search settings and records whether a boost key
+// was present in the document. The canonical empty block that SaveWorkspaceConfig
+// writes for an unset boost (`enabled: false` with empty rule lists) counts as
+// unset, so saving and reloading a config never flips default boost off.
+func (c *SearchConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain SearchConfig
+	var aux plain
+	if err := value.Decode(&aux); err != nil {
+		return err
+	}
+	*c = SearchConfig(aux)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		if value.Content[i].Value != "boost" {
+			continue
+		}
+		if !yamlNodesEqual(value.Content[i+1], canonicalZeroBoostNode) {
+			c.boostSet = true
+		}
+		break
+	}
+	return nil
+}
+
+var canonicalZeroBoostNode = func() *yaml.Node {
+	data, err := yaml.Marshal(BoostConfig{})
+	if err != nil {
+		return &yaml.Node{}
+	}
+	var n yaml.Node
+	if err := yaml.Unmarshal(data, &n); err != nil {
+		return &yaml.Node{}
+	}
+	return documentBody(&n)
+}()
 
 // DedupConfig controls file-level deduplication of search results.
 type DedupConfig struct {
@@ -157,6 +196,11 @@ type BoostConfig struct {
 type BoostRule struct {
 	Pattern string  `yaml:"pattern"`
 	Factor  float32 `yaml:"factor"`
+}
+
+// isZeroBoostConfig reports a BoostConfig that carries no setting at all.
+func isZeroBoostConfig(b BoostConfig) bool {
+	return !b.Enabled && len(b.Penalties) == 0 && len(b.Bonuses) == 0
 }
 
 type EmbedderConfig struct {

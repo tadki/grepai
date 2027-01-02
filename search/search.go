@@ -91,6 +91,10 @@ func (s *Searcher) SearchWithTimings(ctx context.Context, query string, limit in
 
 	results = ApplyBoost(results, s.boostCfg)
 
+	if s.hybridCfg.Enabled && s.boostCfg.Enabled {
+		results = rankExactQueryMatchesFirst(results, query)
+	}
+
 	if s.dedupCfg.Enabled {
 		results = DeduplicateByFile(results)
 	}

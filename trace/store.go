@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,10 @@ import (
 	"github.com/yoanbernabeu/grepai/internal/fileutil"
 )
 
+// ErrSymbolStoreReadOnly is returned when a write method is called on a store
+// opened with NewReadOnlyGOBSymbolStore.
+var ErrSymbolStoreReadOnly = errors.New("symbol store is read-only")
+
 // GOBSymbolStore implements SymbolStore using GOB encoding.
 type GOBSymbolStore struct {
 	indexPath             string
@@ -22,6 +27,7 @@ type GOBSymbolStore struct {
 	fileIndex             map[string]bool
 	fileContentHashes     map[string]string
 	fileExtractorVersions map[string]string
+	readOnly              bool
 	mu                    sync.RWMutex
 }
 
@@ -42,6 +48,17 @@ type gobSymbolData struct {
 
 // NewGOBSymbolStore creates a new GOB-based symbol store.
 func NewGOBSymbolStore(indexPath string) *GOBSymbolStore {
+	return newGOBSymbolStore(indexPath, false)
+}
+
+// NewReadOnlyGOBSymbolStore creates a GOB-based symbol store for read-only
+// query paths. Its Close/Persist never write to disk, Load never creates lock
+// files for a missing index, and write methods return ErrSymbolStoreReadOnly.
+func NewReadOnlyGOBSymbolStore(indexPath string) *GOBSymbolStore {
+	return newGOBSymbolStore(indexPath, true)
+}
+
+func newGOBSymbolStore(indexPath string, readOnly bool) *GOBSymbolStore {
 	return &GOBSymbolStore{
 		indexPath: indexPath,
 		lockPath:  indexPath + ".lock",
@@ -54,11 +71,17 @@ func NewGOBSymbolStore(indexPath string) *GOBSymbolStore {
 		fileIndex:             make(map[string]bool),
 		fileContentHashes:     make(map[string]string),
 		fileExtractorVersions: make(map[string]string),
+		readOnly:              readOnly,
 	}
 }
 
 // Load reads the index from storage.
 func (s *GOBSymbolStore) Load(ctx context.Context) error {
+	if s.readOnly {
+		if _, err := os.Stat(s.indexPath); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -149,6 +172,9 @@ func (s *GOBSymbolStore) encodeIndexBytes() ([]byte, error) {
 
 // Persist writes the index to storage.
 func (s *GOBSymbolStore) Persist(ctx context.Context) error {
+	if s.readOnly {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -219,6 +245,9 @@ func (s *GOBSymbolStore) SaveFile(ctx context.Context, filePath string, symbols 
 // version stays whatever was already stored (or empty) — call
 // SaveFileWithSignature to update both fingerprints at once.
 func (s *GOBSymbolStore) SaveFileWithContentHash(ctx context.Context, filePath string, contentHash string, symbols []Symbol, refs []Reference) error {
+	if s.readOnly {
+		return fmt.Errorf("save file %q: %w", filePath, ErrSymbolStoreReadOnly)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -284,6 +313,9 @@ func (s *GOBSymbolStore) SaveFileWithSignature(ctx context.Context, filePath str
 
 // DeleteFile removes all symbols and references for a file.
 func (s *GOBSymbolStore) DeleteFile(ctx context.Context, filePath string) error {
+	if s.readOnly {
+		return fmt.Errorf("delete file %q: %w", filePath, ErrSymbolStoreReadOnly)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deleteFileUnlocked(filePath)

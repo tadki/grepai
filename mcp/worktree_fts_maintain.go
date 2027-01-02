@@ -35,7 +35,26 @@ const (
 	wtFTSMaintMinFreeBytesCompact = 256 << 20
 	wtFTSMaintErrLogInterval      = time.Minute
 	wtFTSMaintSkipLogInterval     = 10 * time.Minute
+	// wtFTSMaintStepBudget is the default soft time budget for starting merge
+	// slices in one maintenance step. It bounds when new slices start; a slice
+	// already running is never cut off by it.
+	wtFTSMaintStepBudget = 5 * time.Second
+	// wtFTSMaintMergeSliceHardTimeout bounds a single merge slice against a
+	// stuck SQLite statement. Slices are atomic, so cutting one off rolls it
+	// back whole and costs disk work without progress: keep this generous.
+	wtFTSMaintMergeSliceHardTimeout = 60 * time.Second
+	// wtFTSMaintStepLogInterval bounds how often maintenance logs step lines.
+	wtFTSMaintStepLogInterval = 10 * time.Second
 )
+
+// wtFTSStepStats describes what one maintenance step attempted, for logging.
+type wtFTSStepStats struct {
+	kind           string // stage that worked or yielded: merge, vacuum or upgrade
+	mergeSlices    int
+	vacuumPages    int64 // pages this step asked incremental_vacuum to return
+	upgradedLegacy bool
+	yielded        bool // step stopped early because its soft budget ran out
+}
 
 // wtFTSMaintState is the in-memory half of space maintenance; everything that
 // must survive a restart lives in the wt_fts_space ledger. Only the goroutine
@@ -47,7 +66,12 @@ type wtFTSMaintState struct {
 	mergeSlicesPerStep        int
 	mergePages                int
 	vacuumPages               int
-	vacuumFloorPages          int // 0 falls back to wtFTSVacuumFloor
+	vacuumFloorPages          int           // 0 falls back to wtFTSVacuumFloor
+	stepBudget                time.Duration // 0 falls back to wtFTSMaintStepBudget
+	sliceHardTimeout          time.Duration // 0 falls back to wtFTSMaintMergeSliceHardTimeout
+	incrementalVacuum         func(ctx context.Context, conn *sql.Conn, pages int64) error
+	lastStepLogAt             time.Time
+	lastStep                  wtFTSStepStats
 	autoVacuumUpgradeFailed   bool
 	autoVacuumUpgradeDeferred bool
 	upgradeRetryAt            time.Time
@@ -107,6 +131,35 @@ func (m *wtFTSMaintState) vacuumFloorFor(st wtFTSPageStats) int64 {
 		return int64(m.vacuumFloorPages)
 	}
 	return wtFTSVacuumFloor(st)
+}
+
+func (m *wtFTSMaintState) stepBudgetFn() time.Duration {
+	if m.stepBudget > 0 {
+		return m.stepBudget
+	}
+	return wtFTSMaintStepBudget
+}
+
+func (m *wtFTSMaintState) sliceHardTimeoutFn() time.Duration {
+	if m.sliceHardTimeout > 0 {
+		return m.sliceHardTimeout
+	}
+	return wtFTSMaintMergeSliceHardTimeout
+}
+
+func (m *wtFTSMaintState) incrementalVacuumFn() func(context.Context, *sql.Conn, int64) error {
+	if m.incrementalVacuum != nil {
+		return m.incrementalVacuum
+	}
+	return wtFTSIncrementalVacuum
+}
+
+// yield marks the step as stopped early by its soft budget in the given stage.
+func (m *wtFTSMaintState) yield(stage string) {
+	if m.lastStep.kind == "" {
+		m.lastStep.kind = stage
+	}
+	m.lastStep.yielded = true
 }
 
 // wtFTSCompactionMinFreeBytes is max(wtFTSMaintMinFreeBytesCompact,
@@ -179,16 +232,45 @@ func (s *worktreeFTSSyncer) newMaintenanceContext() (context.Context, context.Ca
 }
 
 // maintainStep runs one bounded maintenance step after a sync pass. Failures
-// are logged at most once a minute per kind and never stop the loop.
+// are logged at most once a minute per kind and never stop the loop. A step
+// that yields because its time budget ran out is a normal outcome, logged at
+// most once per wtFTSMaintStepLogInterval.
 func (s *worktreeFTSSyncer) maintainStep(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	start := time.Now()
 	err := s.maintainOnce(ctx)
-	if err == nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil {
+		if err != nil && ctx.Err() == nil {
+			s.maint.logError(err, s.maint.nowTime())
+		}
 		return
 	}
-	s.maint.logError(err, s.maint.nowTime())
+	s.maint.logStep(time.Since(start), s.maint.nowTime())
+}
+
+// logStep records a step that did work or yielded for its budget, throttled to
+// once per wtFTSMaintStepLogInterval. Fields are enums, integers and booleans
+// only: no paths, DSNs or secrets. kind names the stage (upgrade takes
+// precedence, else the stage that yielded or first did work). vacuum_pages is
+// the number of pages the step asked incremental_vacuum to return, not a count
+// of pages actually returned.
+func (m *wtFTSMaintState) logStep(elapsed time.Duration, now time.Time) {
+	st := m.lastStep
+	if st.kind == "" || (st.mergeSlices == 0 && st.vacuumPages == 0 && !st.upgradedLegacy && !st.yielded) {
+		return
+	}
+	if !m.lastStepLogAt.IsZero() && now.Sub(m.lastStepLogAt) < wtFTSMaintStepLogInterval {
+		return
+	}
+	m.lastStepLogAt = now
+	kind := st.kind
+	if st.upgradedLegacy {
+		kind = "upgrade"
+	}
+	log.Printf("worktree lexical maintenance: step kind=%s slices=%d vacuum_pages=%d budget_ms=%d elapsed_ms=%d yielded=%t",
+		kind, st.mergeSlices, st.vacuumPages, m.stepBudgetFn().Milliseconds(), elapsed.Milliseconds(), st.yielded)
 }
 
 // maintainOnce runs one bounded space-maintenance step: the legacy
@@ -203,6 +285,7 @@ func (s *worktreeFTSSyncer) maintainStep(ctx context.Context) {
 func (s *worktreeFTSSyncer) maintainOnce(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.maint.lastStep = wtFTSStepStats{} // reset even on early returns so logStep never reports an earlier step
 	if s.db == nil || s.stopped {
 		return nil
 	}
@@ -219,29 +302,43 @@ func (s *worktreeFTSSyncer) maintainOnce(ctx context.Context) error {
 	return err
 }
 
+// maintainLocked runs the legacy upgrade first on the parent context: a
+// legacy VACUUM cannot be resumed, so cutting it off at a soft budget would
+// restart gigabytes of work on every tick. Only the resumable work after it
+// (merge slices and incremental vacuum) runs inside the soft budget window.
 func (s *worktreeFTSSyncer) maintainLocked(ctx context.Context) error {
 	st, err := wtFTSReadPageStats(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	mode, err := wtFTSAutoVacuumMode(ctx, s.db)
+	beforeMode, err := wtFTSAutoVacuumMode(ctx, s.db)
 	if err != nil {
 		return err
 	}
-
-	mode, err = s.upgradeLegacyFileLocked(ctx, st, mode)
+	mode, err := s.upgradeLegacyFileLocked(ctx, st, beforeMode)
 	if err != nil {
 		return err
 	}
+	s.maint.lastStep.upgradedLegacy = beforeMode == 0 && mode == 2
 
+	stepCtx, cancel := context.WithTimeout(ctx, s.maint.stepBudgetFn())
+	defer cancel()
 	sp, err := s.readSpaceLocked(ctx)
 	if err != nil {
 		return err
 	}
-	if !sp.Compacting && s.compactionDue(sp, st.LiveBytes()) {
+	finished, err := s.maintainCycleLocked(ctx, stepCtx, st, sp)
+	if err != nil {
+		return err
+	}
+	return s.returnFreePagesLocked(ctx, stepCtx, mode, finished)
+}
+
+func (s *worktreeFTSSyncer) maintainCycleLocked(ctx, stepCtx context.Context, st wtFTSPageStats, sp wtFTSSpace) (bool, error) {
+	if !sp.Compacting && s.compactionDue(sp, st.LiveBytes()) && stepCtx.Err() == nil {
 		started, err := s.startCompactionLocked(ctx, sp, st)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if started {
 			sp.Compacting = true
@@ -249,14 +346,13 @@ func (s *worktreeFTSSyncer) maintainLocked(ctx context.Context) error {
 			sp.CycleSlices = 0
 		}
 	}
-
-	finished := false
 	if sp.Compacting {
-		if finished, err = s.advanceCompactionLocked(ctx, sp); err != nil {
-			return err
-		}
+		return s.advanceCompactionLocked(stepCtx, ctx, sp)
 	}
-	return s.returnFreePagesLocked(ctx, mode, finished)
+	if stepCtx.Err() != nil {
+		s.maint.yield("merge")
+	}
+	return false, nil
 }
 
 // upgradeLegacyFileLocked converts a file written without auto_vacuum to
@@ -335,46 +431,81 @@ func (s *worktreeFTSSyncer) startCompactionLocked(ctx context.Context, sp wtFTSS
 	return true, nil
 }
 
-// advanceCompactionLocked runs at most mergeSlicesPerStep slices of the
-// running cycle on one pinned connection. The first slice of a cycle uses the
-// negative merge argument (all b-trees into one merge), every later one the
-// positive form that never pulls new writes into the started merge.
-func (s *worktreeFTSSyncer) advanceCompactionLocked(ctx context.Context, sp wtFTSSpace) (bool, error) {
+// advanceCompactionLocked runs merge slices of the running cycle on one
+// pinned connection, starting new slices only while the soft budget stepCtx
+// has time left. An in-flight slice is never cut off by the soft budget: merge
+// slices are atomic, so interrupting one rolls back all its work. It uses the
+// separate hard cap (sliceHardTimeoutFn) instead; its ledger bookkeeping uses
+// progressCtx (the parent maintenance context).
+func (s *worktreeFTSSyncer) advanceCompactionLocked(stepCtx, progressCtx context.Context, sp wtFTSSpace) (bool, error) {
 	if sp.CycleSlices > wtFTSMaintMaxCycleSlices {
-		if err := s.markCompactionDoneLocked(ctx); err != nil {
+		if err := s.markCompactionDoneLocked(progressCtx); err != nil {
 			return false, err
 		}
 		log.Printf("worktree lexical maintenance: compaction cycle exceeded %d slices, closing it (the index stays queryable)", wtFTSMaintMaxCycleSlices)
 		return true, nil
 	}
-	conn, err := s.db.Conn(ctx)
+	conn, err := s.db.Conn(progressCtx)
 	if err != nil {
 		return false, fmt.Errorf("worktree lexical maintenance: pin merge connection: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
-	pages := s.maint.mergePageCount()
-	merge := s.maint.mergeSliceFn()
 	finished := false
 	for ran := 0; ran < s.maint.mergeSliceCount() && !finished; ran++ {
-		done, err := merge(ctx, conn, pages, sp.CycleSlices == 0)
-		if err != nil {
-			return false, err
+		if stepCtx.Err() != nil {
+			break
 		}
-		if err := s.markCompactionProgressLocked(ctx, 1); err != nil {
+		done, err := s.mergeOneSliceLocked(conn, progressCtx, s.maint.mergePageCount(), sp.CycleSlices == 0)
+		if err != nil {
 			return false, err
 		}
 		sp.CycleSlices++
 		finished = done
 	}
 	if !finished {
+		if stepCtx.Err() != nil {
+			s.maint.yield("merge")
+		}
 		return false, nil
 	}
-	if err := s.markCompactionDoneLocked(ctx); err != nil {
+	if err := s.markCompactionDoneLocked(progressCtx); err != nil {
 		return false, err
 	}
 	log.Printf("worktree lexical maintenance: compaction cycle finished in %d slices%s", sp.CycleSlices, wtFTSFormatElapsed(s.maint.cycleStartedAt, s.maint.nowTime()))
 	return true, nil
+}
+
+// mergeOneSliceLocked runs one merge slice with the hard cap as its only
+// budget. On hard timeout the slice is canceled: an in-flight slice rolls back
+// whole (the driver can still report ctx.Err() after a slice that had already
+// committed, in which case the uncounted slice is simply redone). The error is
+// returned WITHOUT wrapping context.DeadlineExceeded so maintainOnce arms the
+// error backoff (no 1s retry loop re-running a slice that cannot fit its cap).
+// Parent cancellation is returned as context.Canceled and never backs off.
+func (s *worktreeFTSSyncer) mergeOneSliceLocked(conn *sql.Conn, progressCtx context.Context, pages int, first bool) (bool, error) {
+	hardCap := s.maint.sliceHardTimeoutFn()
+	hardCtx, cancel := context.WithTimeout(progressCtx, hardCap)
+	defer cancel()
+
+	done, err := s.maint.mergeSliceFn()(hardCtx, conn, pages, first)
+	if err != nil {
+		if progressCtx.Err() != nil {
+			return false, progressCtx.Err()
+		}
+		if hardCtx.Err() == context.DeadlineExceeded {
+			return false, fmt.Errorf("worktree lexical maintenance: merge slice hard timeout after %s", hardCap)
+		}
+		return false, err
+	}
+	if err := s.markCompactionProgressLocked(progressCtx, 1); err != nil {
+		return false, err
+	}
+	if s.maint.lastStep.kind == "" {
+		s.maint.lastStep.kind = "merge"
+	}
+	s.maint.lastStep.mergeSlices++
+	return done, nil
 }
 
 func wtFTSFormatElapsed(start, now time.Time) string {
@@ -389,7 +520,7 @@ func wtFTSFormatElapsed(start, now time.Time) string {
 // (the floor keeps a pool of pages for later inserts; without the cycle
 // clause a file smaller than the floor would never return the pages a cycle
 // freed). A passive checkpoint then lands any truncation in the main file.
-func (s *worktreeFTSSyncer) returnFreePagesLocked(ctx context.Context, mode int, cycleJustFinished bool) error {
+func (s *worktreeFTSSyncer) returnFreePagesLocked(ctx, stepCtx context.Context, mode int, cycleJustFinished bool) error {
 	if mode != 2 {
 		return nil
 	}
@@ -409,17 +540,42 @@ func (s *worktreeFTSSyncer) returnFreePagesLocked(ctx context.Context, mode int,
 		pages = limit
 	}
 	if pages > 0 {
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return fmt.Errorf("worktree lexical maintenance: pin vacuum connection: %w", err)
-		}
-		vacuumErr := wtFTSIncrementalVacuum(ctx, conn, pages)
-		_ = conn.Close()
-		if vacuumErr != nil {
-			return vacuumErr
+		if err := s.vacuumStepLocked(ctx, stepCtx, pages); err != nil {
+			return err
 		}
 	}
 	return s.landTruncationLocked(ctx)
+}
+
+// vacuumStepLocked runs incremental_vacuum under the soft budget window.
+// Unlike merge slices, incremental_vacuum commits page by page, so a step
+// budget timeout keeps the pages already returned: it is a yield, not a failure.
+func (s *worktreeFTSSyncer) vacuumStepLocked(ctx, stepCtx context.Context, pages int64) error {
+	if stepCtx.Err() != nil {
+		s.maint.yield("vacuum")
+		return nil
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("worktree lexical maintenance: pin vacuum connection: %w", err)
+	}
+	if s.maint.lastStep.kind == "" {
+		s.maint.lastStep.kind = "vacuum"
+	}
+	s.maint.lastStep.vacuumPages = pages
+	vacuumErr := s.maint.incrementalVacuumFn()(stepCtx, conn, pages)
+	_ = conn.Close()
+	if vacuumErr == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stepCtx.Err() != nil {
+		s.maint.yield("vacuum")
+		return nil
+	}
+	return vacuumErr
 }
 
 // landTruncationLocked runs a passive checkpoint whenever the main file on

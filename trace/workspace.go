@@ -7,8 +7,33 @@ import (
 	"github.com/yoanbernabeu/grepai/config"
 )
 
-// LoadWorkspaceSymbolStores loads GOBSymbolStores for workspace projects.
-// If projectName is non-empty, only that project's store is loaded.
+// WorkspaceScope identifies the workspace and project a workspace symbol store
+// serves, letting callers resolve per-project resources such as the RPG graph.
+type WorkspaceScope interface {
+	WorkspaceName() string
+	ProjectName() string
+}
+
+// scopedSymbolStore adds the workspace/project identity to a project GOB store
+// without changing the SymbolStore behavior of the inner store.
+type scopedSymbolStore struct {
+	SymbolStore
+	workspace string
+	project   string
+}
+
+func (s *scopedSymbolStore) WorkspaceName() string { return s.workspace }
+func (s *scopedSymbolStore) ProjectName() string   { return s.project }
+
+var (
+	_ SymbolStore    = (*scopedSymbolStore)(nil)
+	_ WorkspaceScope = (*scopedSymbolStore)(nil)
+	_ WorkspaceScope = (*PostgresSymbolStore)(nil)
+)
+
+// LoadWorkspaceSymbolStores loads symbol stores for workspace projects (local GOB
+// stores are opened read-only). If projectName is non-empty, only that project's
+// store is loaded.
 func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName string) ([]SymbolStore, error) {
 	wsCfg, err := config.LoadWorkspaceConfig()
 	if err != nil {
@@ -22,22 +47,14 @@ func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName s
 	if err != nil {
 		return nil, err
 	}
+	projects, err := selectWorkspaceProjects(ws, workspaceName, projectName)
+	if err != nil {
+		return nil, err
+	}
 
-	var projects []config.ProjectEntry
-	if projectName != "" {
-		found := false
-		for _, p := range ws.Projects {
-			if p.Name == projectName {
-				projects = []config.ProjectEntry{p}
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("project %q not found in workspace %q", projectName, workspaceName)
-		}
-	} else {
-		projects = ws.Projects
+	wsName := ws.Name
+	if wsName == "" {
+		wsName = workspaceName
 	}
 
 	stores := make([]SymbolStore, 0, len(projects))
@@ -54,7 +71,11 @@ func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName s
 			}
 			ss = pgStore
 		} else {
-			ss = NewGOBSymbolStore(config.GetSymbolIndexPath(p.Path))
+			ss = &scopedSymbolStore{
+				SymbolStore: NewReadOnlyGOBSymbolStore(config.GetSymbolIndexPath(p.Path)),
+				workspace:   wsName,
+				project:     p.Name,
+			}
 		}
 		if err := ss.Load(ctx); err != nil {
 			ss.Close()
@@ -64,6 +85,18 @@ func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName s
 		stores = append(stores, ss)
 	}
 	return stores, nil
+}
+
+func selectWorkspaceProjects(ws *config.Workspace, workspaceName, projectName string) ([]config.ProjectEntry, error) {
+	if projectName == "" {
+		return ws.Projects, nil
+	}
+	for _, p := range ws.Projects {
+		if p.Name == projectName {
+			return []config.ProjectEntry{p}, nil
+		}
+	}
+	return nil, fmt.Errorf("project %q not found in workspace %q", projectName, workspaceName)
 }
 
 // CloseSymbolStores closes all symbol stores in the slice.
