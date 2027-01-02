@@ -42,6 +42,14 @@ type wtIndexRunner struct {
 	scopeBusy     map[string]bool
 	catchupQueued map[string]bool
 
+	// Cross-pass zero-chunk memory per scope (path -> content hash).
+	// IndexFile writes no document when a file yields zero chunks, so the
+	// document summary alone cannot tell a later pass that the file was
+	// already seen; this memory prevents re-queueing unchanged content.
+	// Only the pass holding the scope touches its inner map.
+	zeroChunkMu sync.Mutex
+	zeroChunk   map[string]map[string]string
+
 	// Bounded regular pass knobs (§SEE-1808 H2 §SPEC-018/§SPEC-026): a regular
 	// worker slot only indexes fresh edits (at or after the scope's freshness
 	// watermark) up to regularPassMaxFiles files / regularPassMaxDuration of
@@ -479,7 +487,7 @@ func (r *wtIndexRunner) catchUpWorktreeIndex(ctx context.Context, rootSlash stri
 	}
 
 	wtStore := newWorktreePrefixStore(inner, rootSlash, "workspace:"+r.ws.Name)
-	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{rescan: true, guard: guard})
+	res, err := runWorktreePass(ctx, wtStore, rootPath, emb, chunker, scanner, wtPassOptions{rescan: true, guard: guard, zeroChunk: r.zeroChunkFor(rootSlash)})
 	if err != nil {
 		log.Printf("watch-worktrees: catch-up %s failed (seeded index kept): %v", rootSlash, err)
 		return
@@ -641,6 +649,7 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 		inlineTimeout: r.inlineFileBudget(),
 		freshSince:    freshSince,
 		guard:         guard,
+		zeroChunk:     r.zeroChunkFor(rootSlash),
 	})
 	if err != nil {
 		return err
@@ -665,9 +674,29 @@ func (r *wtIndexRunner) reconcile(ctx context.Context, rootSlash string) error {
 	return nil
 }
 
+// zeroChunkFor returns the scope's cross-pass zero-chunk memory, creating it
+// on first use. Only one pass runs per scope at a time (scopeBusy), so the
+// inner map needs no lock of its own; forgetScope never mutates inner maps.
+func (r *wtIndexRunner) zeroChunkFor(rootSlash string) map[string]string {
+	r.zeroChunkMu.Lock()
+	defer r.zeroChunkMu.Unlock()
+	if r.zeroChunk == nil {
+		r.zeroChunk = map[string]map[string]string{}
+	}
+	m := r.zeroChunk[rootSlash]
+	if m == nil {
+		m = map[string]string{}
+		r.zeroChunk[rootSlash] = m
+	}
+	return m
+}
+
 // forgetScope drops a recycled scope's bookmark state (§SPEC-027 LOW: the
 // watermark maps would otherwise keep a recycled scope forever).
 func (r *wtIndexRunner) forgetScope(rootSlash string) {
+	r.zeroChunkMu.Lock()
+	delete(r.zeroChunk, rootSlash)
+	r.zeroChunkMu.Unlock()
 	r.watermarkMu.Lock()
 	delete(r.watermarks, rootSlash)
 	r.watermarkMu.Unlock()
